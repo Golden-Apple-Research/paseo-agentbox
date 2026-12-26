@@ -206,6 +206,9 @@ began earlier.
 
 A launch in a workspace marked untrusted gets no session.
 The model covers created and trusted workspaces; the unknown and unreadable cases are examples.
+An *Allow Sessions* that reports a record it can't read or write leaves the workspace blocked, also after a restart: the metadata of a workspace the running plugin lists lets go of the mark only once the record holds it, and the record lets go of it last.
+A start while the record is being written without the workspace gets no session either.
+One gap stays: when neither the record nor the metadata could be written as the workspace was made, only the running plugin knows of the block (its log says so), and a restart ends it.
 
 **Tests:**
 
@@ -213,8 +216,13 @@ The model covers created and trusted workspaces; the unknown and unreadable case
 - `test/plugin.test.ts`: "no workspace, history opens and untrusted workspaces get nothing", "hardening: an untrusted
   workspace stays blocked after a restart even when the metadata write failed", "review 2: an unreadable list of
   untrusted workspaces blocks sessions until it can be read", "a workspace whose allowing could not be written stays
-  blocked, and allowing it again holds after a restart", "a workspace marked untrusted again while its allowing is
-  written stays marked"
+  blocked, and allowing it again holds after a restart", "a workspace only its metadata marks untrusted stays blocked
+  after a restart when its allowing could not be written", "a workspace only its metadata marks untrusted stays blocked
+  after a restart when the plugin stops while its allowing can't be written", "a start gets no session while the
+  workspace's allowing is being written, and none once that failed", "of two allowings of a workspace at once, one that
+  says it worked allowed it, also when the other could not be written", "while the list of untrusted workspaces can't be read,
+  allowing one says so and leaves its metadata as it is, marked or not; once it can be read, it works", "a workspace
+  marked untrusted again while its allowing is written stays marked"
 
 ### S5
 
