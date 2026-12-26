@@ -21,7 +21,7 @@ import {
 } from "../shared/box-updates";
 import { GROUP_NAME_MAX, MAX_GROUPS, MAX_MEMBERSHIPS, type GroupNameProblem } from "../shared/box-groups";
 import { count, listOf } from "./count";
-import { quoted, SUMMARY_TEXTS, titleCase } from "./ui-texts";
+import { quoted, RAN_OUT, SUMMARY_TEXTS, titleCase } from "./ui-texts";
 
 /*
  * Every text of the Boxes tab, in one place: the view model (`client/boxes-view.ts`) and the screen
@@ -284,6 +284,9 @@ export const BOX_TEXTS = {
     /** The daemon's next look at the running boxes changes it. */
     soon: (has: string, gb: number) => `Up to ${has} for now. The running box gets ${gb} GB within a minute.`,
     unknown: (gb: number) => `Up to ${gb} GB is chosen. What the running box has can't be read right now.`,
+    /** Linux ended programs in the box, whose own memory ran out or the host's. */
+    ended: (programs: number, offered: boolean) =>
+      `Since the box started, Linux ended ${count(programs, "program")} as memory ran out.${offered ? " If the box was at its limit, Memory… gives it a higher one; else run less at once." : ""}`,
     dialogTitle: (title: string) => `Change Memory of ${quoted(title)}`,
     what: "The most memory everything in this box may use together; nothing is reserved. At its limit the box gets slow, and then Linux ends a program in it.",
     asAll: (gb: number) => `Same as all boxes (${gb} GB)`,
@@ -315,6 +318,7 @@ export const BOX_TEXTS = {
     updateLast: "Last update",
     previews: "Preview addresses",
     memory: "Memory",
+    ranOut: RAN_OUT,
     idle: "When idle",
     state: "Reported state",
     error: "Last error",

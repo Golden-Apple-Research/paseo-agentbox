@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { BoxCommand, RunLimits } from "./box-command";
 import type { LogText } from "./log-text";
@@ -18,6 +18,8 @@ export const CGROUP_ROOT = "/sys/fs/cgroup";
 
 /** What a running box uses. */
 export interface BoxUse {
+  /** The kernel's number of the control group: a box started again has another one, and counts from nothing. */
+  group: string;
   /**
    * The bytes its programs hold: their own memory and what they share, files in a memory file system (`/dev/shm`) among it.
    * Without the files the kernel keeps in memory to read them faster, which it drops by itself.
@@ -27,6 +29,8 @@ export interface BoxUse {
   limit: number | null;
   /** How long its programs ran since it started, all cores together, in ms. */
   ran: number;
+  /** How many of its programs the kernel ended since it started, as memory ran out; null when that can't be read. */
+  ended: number | null;
 }
 
 /** How often Podman is asked at most to find the boxes it fails at: one among 1000, or a few among 40. */
@@ -67,20 +71,31 @@ export async function boxCgroups(command: Pick<BoxCommand, "podman">, names: rea
 
 /** What the box with the control group `group` uses now; null when that can't be read, as the box stopped meanwhile. */
 export async function readBoxUse(group: string, root: string = CGROUP_ROOT): Promise<BoxUse | null> {
-  const text = (file: string) => readFile(join(root, group, file), "utf8");
+  const folder = join(root, group);
+  const text = (file: string) => readFile(join(folder, file), "utf8");
+  const number = async () => String((await stat(folder, { bigint: true })).ino);
   try {
-    return boxUseOf(await Promise.all([text("memory.stat"), text("memory.max"), text("cpu.stat")]));
+    const began = await number();
+    const events = text("memory.events").catch(() => "");
+    const use = boxUseOf(await Promise.all([text("memory.stat"), text("memory.max"), text("cpu.stat"), events]));
+    // Another group by now: the box was started again in between, and the numbers may be of both.
+    return use === null || (await number()) !== began ? null : { group: began, ...use };
   } catch {
     return null;
   }
 }
 
-/** `BoxUse` from the texts of the group's files; null when one lacks its number. Pure. */
-export function boxUseOf([memory, max, cpu]: readonly [memory: string, max: string, cpu: string]): BoxUse | null {
+/** The numbers of a `BoxUse` from the texts of the group's files; null when one but the last lacks its number. Pure. */
+export function boxUseOf([memory, max, cpu, events]: readonly [
+  memory: string,
+  max: string,
+  cpu: string,
+  events: string,
+]): Omit<BoxUse, "group"> | null {
   const [own, shared, ranUs] = [numberAt(memory, "anon"), numberAt(memory, "shmem"), numberAt(cpu, "usage_usec")];
   const limit = max.trim() === "max" ? null : numberOf(max.trim());
   if (own === undefined || shared === undefined || ranUs === undefined || limit === undefined) return null;
-  return { uses: own + shared, limit, ran: Math.floor(ranUs / 1000) };
+  return { uses: own + shared, limit, ran: Math.floor(ranUs / 1000), ended: numberAt(events, "oom_kill") ?? null };
 }
 
 /** The number of the line `<key> <number>`. */

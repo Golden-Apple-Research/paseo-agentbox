@@ -5,11 +5,12 @@ import type { Stream } from "./connections-place";
 import { leading } from "./connections-texts";
 import type { RowLine } from "./list";
 import { RESOURCES_TEXTS } from "./resources-texts";
+import { RAN_OUT } from "./ui-texts";
 
 /*
  * What the *Resources* screen shows (invariant B45), worked out without React from the answers it got while it is open:
  * the figures of the host and of each running box, the bars of the last minutes, and how thick and how fast the line to
- * each box is. The daemon counts processor time and keeps nothing, so how busy a processor was comes from two answers and
+ * each box is. The daemon counts processor time and keeps no earlier count, so how busy a processor was comes from two answers and
  * the time between them.
  */
 
@@ -265,6 +266,7 @@ function boxViews(
       title: project?.title ?? called(name),
       project: project?.id ?? null,
       full: use !== null && share(use.uses, use.limit) >= FULL,
+      ranOut: use?.ranOut === true,
       cores: busy(now, worked),
       held: bars.map(({ last }) => (last === undefined ? null : useIn(last, name))),
       past: bars.map(({ steps }) => busy(steps, worked)),
@@ -274,12 +276,15 @@ function boxViews(
   const top = Math.max(1, ...read.flatMap(({ past }) => past.map((cores) => cores ?? 0)));
   const most = Math.max(0, ...read.map(({ use }) => use?.uses ?? 0));
   return read
-    .map(({ name, use, title, project, full, cores, held, past }) => ({
+    .map(({ name, use, title, project, full, ranOut, cores, held, past }) => ({
       name,
       title,
       project,
       full,
-      line: { look: full ? T.full : null, text: leading(use === null ? T.unread : null, "boxes") },
+      line: {
+        look: [full ? T.full : null, ranOut ? RAN_OUT : null].filter((look) => look !== null).join(" · ") || null,
+        text: leading(use === null ? T.unread : null, "boxes"),
+      },
       figures:
         use === null
           ? null

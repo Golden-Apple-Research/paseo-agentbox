@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { memoryLine } from "../client/box-memory-view";
-import { CGROUP_CALLS, readBoxUse } from "../server/box-cgroup";
+import { memoryLine, ranOutLately, ranOutLine } from "../client/box-memory-view";
+import { CGROUP_CALLS, readBoxUse, type BoxUse } from "../server/box-cgroup";
 import type { BoxCommand, RunResult } from "../server/box-command";
 import { BoxMemoryLimits, MEMORY_LOOK_MS, UNREAD_LOOKS } from "../server/box-memory";
+import { RAN_OUT_NEWS_MS, RanOutBoxes } from "../server/box-ran-out";
 import type { BoxSource } from "../server/box-source";
 import { Lifetime } from "../server/lifetime";
 import { logLine } from "../server/log-text";
@@ -51,6 +52,8 @@ interface Running {
   /** Bytes they share. */
   shared?: number;
   limit: number;
+  /** How many of its programs the kernel ended, null when it does not say. */
+  ended?: number | null;
   state?: string;
   /** Podman does not say where it stands. */
   unread?: boolean;
@@ -81,11 +84,7 @@ function looks(
       if (argv[0] === "container") {
         const asked = Object.entries(boxes).filter(([name]) => argv.includes(containerName(name)));
         for (const [name, box] of asked)
-          putCgroup(
-            cgroups,
-            containerName(name),
-            isRunning(box) ? { own: box.uses, shared: box.shared ?? 0, limit: box.limit } : null,
-          );
+          putCgroup(cgroups, containerName(name), isRunning(box) ? { ...box, own: box.uses } : null);
         return done(
           asked
             .map(
@@ -145,6 +144,8 @@ function looks(
       limits.changed();
       await limits.settled();
     },
+    /** The box `name` is started again, and nobody looked meanwhile. */
+    restart: (name: string) => putCgroup(cgroups, containerName(name), null),
     /** `ms` pass, and what then began is through. */
     async pass(ms: number) {
       time.advance(ms);
@@ -235,13 +236,83 @@ test("B246: Podman is asked where the running boxes' control groups stand, and o
 
 test("B246: what a box uses is its programs' own memory and what they share, never the files the kernel can drop; one that can't be read has no numbers", async () => {
   const root = tempDir("av-cgroups-");
+  const read = async () => {
+    const { group, ...numbers } = (await readBoxUse(cgroupOf("web"), root))!;
+    return { group, numbers };
+  };
   putCgroup(root, "web", { own: 1000, shared: 500, limit: 4 * GB });
-  assert.deepEqual(await readBoxUse(cgroupOf("web"), root), { uses: 1500, limit: 4 * GB, ran: 0 });
+  const { group, numbers } = await read();
+  assert.deepEqual(numbers, { uses: 1500, limit: 4 * GB, ran: 0, ended: 0 });
   putCgroup(root, "web", { own: 1000, limit: "max" });
-  assert.deepEqual(await readBoxUse(cgroupOf("web"), root), { uses: 1000, limit: null, ran: 0 });
+  assert.deepEqual(await read(), { group, numbers: { uses: 1000, limit: null, ran: 0, ended: 0 } });
+  // Started again, it has another group in the same place.
+  putCgroup(root, "web", null);
+  putCgroup(root, "web", { own: 1000, limit: "max" });
+  assert.notEqual((await read()).group, group);
   putCgroup(root, "web", { own: -1, limit: 4 * GB });
   assert.equal(await readBoxUse(cgroupOf("web"), root), null);
   assert.equal(await readBoxUse(cgroupOf("gone"), root), null);
+});
+
+test("B44: programs the kernel ended in a box as memory ran out are counted since its start, and news for a day; where the kernel does not say, neither does the answer", async () => {
+  const web: Running = { uses: GB, limit: 6 * GB };
+  const w = looks({ web, shop: { uses: GB, limit: 6 * GB, ended: null } }, all(6));
+  await w.save(all(6));
+  const says = async (name: string) => {
+    const answer = boxMemoryViewSchema.parse(await w.answer());
+    return [ranOutLine(answer, name)?.match(/ended (.+) as/)?.[1] ?? null, ranOutLately(answer, name)];
+  };
+  assert.deepEqual(await says("web"), [null, false]);
+  web.ended = 1;
+  assert.deepEqual(await says("web"), ["1 program", true]);
+  await w.pass(RAN_OUT_NEWS_MS - 1);
+  assert.deepEqual(await says("web"), ["1 program", true]);
+  await w.pass(1);
+  assert.deepEqual(await says("web"), ["1 program", false]);
+  // For a moment the kernel does not say: that is no "0", after which the one of before would be news again.
+  web.ended = null;
+  assert.deepEqual(await says("web"), [null, false]);
+  web.ended = 1;
+  assert.deepEqual(await says("web"), ["1 program", false]);
+  // Once more: news again.
+  web.ended = 3;
+  assert.deepEqual(await says("web"), ["3 programs", true]);
+  // A higher limit is what helps, so it is said no more until it happens again.
+  await w.save(all(8));
+  assert.deepEqual(await says("web"), ["3 programs", false]);
+  await w.save(all(6));
+  assert.deepEqual(await says("web"), ["3 programs", false]);
+  web.ended = 4;
+  assert.deepEqual(await says("web"), ["4 programs", true]);
+  assert.deepEqual(await says("shop"), [null, false]);
+});
+
+test("B44: a box started again counts from nothing, also when as many programs were ended in it since", async () => {
+  const web: Running = { uses: GB, limit: 6 * GB, ended: 2 };
+  const w = looks({ web }, all(6));
+  const lately = async () => ranOutLately(await w.answer(), "web");
+  assert.equal(await lately(), true);
+  await w.pass(RAN_OUT_NEWS_MS);
+  assert.equal(await lately(), false);
+  // Nobody looked before the two of now.
+  w.restart("web");
+  assert.equal(await lately(), true);
+  w.restart("web");
+  web.ended = 0;
+  assert.equal(ranOutLine(await w.answer(), "web"), null);
+});
+
+test("B44: of two windows' answers the one read first and done last changes nothing", () => {
+  let now = 0;
+  const boxes = new RanOutBoxes(() => now);
+  const of = (use: Partial<BoxUse>) =>
+    boxes.of("web", { group: "7", uses: GB, limit: 6 * GB, ran: 5_000, ended: 1, ...use });
+  assert.deepEqual(of({}), { programs: 1, lately: true });
+  now = RAN_OUT_NEWS_MS;
+  assert.deepEqual(of({ ran: 4_999 }), { programs: 1, lately: false });
+  // Between the two readings a program was ended, and the box got another limit.
+  assert.deepEqual(of({ ended: 2, limit: 8 * GB }), { programs: 2, lately: true });
+  assert.deepEqual(of({}), { programs: 2, lately: true });
 });
 
 test("B246: a limit saved reaches each running box that has another, at once and without a restart; a stopped one gets it in the look after its start", async () => {
@@ -258,8 +329,8 @@ test("B246: a limit saved reaches each running box that has another, at once and
   assert.deepEqual(await w.answer(), {
     host: HOST,
     running: [
-      { name: "web", now: { has: 12 * GB, uses: GB }, refused: null },
-      { name: "shop", now: { has: 4 * GB, uses: GB }, refused: null },
+      { name: "web", now: { has: 12 * GB, uses: GB }, refused: null, ranOut: null },
+      { name: "shop", now: { has: 4 * GB, uses: GB }, refused: null, ranOut: null },
     ],
     moving: false,
   });
@@ -299,7 +370,7 @@ test("B246: a box that uses too much for a lower limit keeps the one it has, the
   assert.deepEqual(w.updates(), []);
   const answer = await w.answer();
   // What its programs share counts: the kernel can't take that back either.
-  assert.deepEqual(answer.running, [{ name: "web", now: { has: 6 * GB, uses: 5 * GB }, refused: null }]);
+  assert.deepEqual(answer.running, [{ name: "web", now: { has: 6 * GB, uses: 5 * GB }, refused: null, ranOut: null }]);
   assert.ok(boxMemoryViewSchema.safeParse(answer).success);
   // It waits for the box, not for a look, so the app need not ask again soon.
   assert.equal(answer.moving, false);
@@ -406,7 +477,7 @@ test("B246: a box Podman does not change is named as refused, with one log line,
   await w.save(all(8));
   assert.deepEqual(await w.answer(), {
     host: HOST,
-    running: [{ name: "web", now: { has: 6 * GB, uses: GB }, refused: 8 }],
+    running: [{ name: "web", now: { has: 6 * GB, uses: GB }, refused: 8, ranOut: null }],
     moving: false,
   });
   assert.match(await w.line("web"), /^Up to 6 GB for now: Podman couldn't change the running box\./);

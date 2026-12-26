@@ -342,14 +342,14 @@ Some parts that open and close move softly (a quarter of a second); which places
 Each row shows the project's name after its [icon](#project-icons) (a box no project's folder names shows the box's
 name after the icon of a box). Under the name stands one quiet line: the box's state with its dot (*Running*, *Stopped*,
 *No network*, *Not working* when Podman reports the box as `dead`, or with a spinner what a job under way does, such as
-*Stopping…*), then *Update available* while the box runs an older image or npm has a [newer Claude Code or Codex](setup.md#newer-tools), *Waiting to update* while its update waits, or
+*Stopping…*), then *Ran out of memory* when Linux ended a program in the box because of that (for a day, or until the box is started again or gets another limit), *Update available* while the box runs an older image or npm has a [newer Claude Code or Codex](setup.md#newer-tools), *Waiting to update* while its update waits, or
 *Update failed* until one succeeds. A project without a box says *No box yet*, or why
 it gets none: its folder name is no box name, or another project has the same.
 At the row's right end stands at most one button, for what comes next: *Create Box* for a project without a box (*Create Box…* in box mode, when an earlier box of this name left its files: it asks first whether they are this project's, [Setup](setup.md#box-mode-set-up-and-back)), *Update…* where an update is there or the last one failed, *Start*
 for a stopped box, *Preview ↗* for one that runs and has a preview address, *Restart* for one that runs without a network, *Force Stop…* or *Force Restart…* where that action just found the box in use.
 
 A press on the row opens the rest in place, one fact per line: the project folder, the box name where it is not the
-project's, how to get the update, what it waits for, and when and why the last one failed, each preview address, that the box has another number of them than set now, how much memory the box may use, when it is stopped as [idle](setup.md#idle-boxes) or was, the state
+project's, how to get the update, what it waits for, and when and why the last one failed, each preview address, that the box has another number of them than set now, how much memory the box may use, how many programs Linux ended as memory ran out since the box started, when it is stopped as [idle](setup.md#idle-boxes) or was, the state
 as Podman reported it where the row's word does not say it, the last error, the project's Agent Vault services, and its
 Claude account with its mark, how the project gets it and its pill. Under them stands what else can be done: *Preview 2
 ↗* and on for the further preview addresses of a box that runs, *Preview ↗* or *Start* where another button has the row's place, *Files* for a box that runs
@@ -556,11 +556,11 @@ the *Boxes* tab.
   reach the top at its limit, the host's when nothing is left. The host's bars show the boxes' part apart from everything
   else; one drawn as an outline is of a time in which that part is not known, as while a box starts or stops.
 - **Processor** is how many cores are busy, as a mean over the last 2 seconds. The bars of all boxes share one scale, so a higher bar is a busier box.
-- **When it measures.** Every 2 seconds, and only while someone looks at the screen: nothing is measured or kept
+- **When it measures.** Every 2 seconds, and only while someone looks at the screen: nothing is measured
   otherwise, so the bars begin anew each time it is opened.
 
-A box or a host from nine tenths of its memory on says *Memory nearly full*. While Podman fails, the boxes it named last
-stay for about a minute. What the numbers come from and who can read them:
+A box or a host from nine tenths of its memory on says *Memory nearly full*, and a box that ran out of memory says that
+for as long as [its row](#the-boxes-tab) does. While Podman fails, the boxes it named last stay for about a minute. What the numbers come from and who can read them:
 [Security](security.md#box-overview-and-actions).
 
 ## The Connections page
