@@ -21,6 +21,8 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import fc from "fast-check";
 import {
@@ -2581,16 +2583,102 @@ test("B29 box mode: before each start the attachment folders get mode 0300 back 
   assert.deepEqual(await w.builtIn.attachmentsOld(["web"]), []);
 });
 
-test("B29: outside box mode the attachment folders are neither made nor changed nor checked, and no box is asked to be set up again", async () => {
+test("B29: outside box mode no box can list Paseo's uploads: group and others lose the list when a box is made and before each start, and nothing else changes", async () => {
+  const w = world();
+  w.project("web");
+  const uploads = join(w.paseoHome, "uploads");
+  const mode = () => lstatSync(uploads).mode & 0o7777;
+  chmodSync(uploads, 0o755);
+  assert.equal((await w.act({ action: "new", name: "web", project: "prj_web" })).state, "done");
+  assert.equal(mode(), 0o711);
+  // Paseo made it anew, or someone opened it; one Paseo's umask closed further stays so.
+  for (const [before, after] of [
+    [0o775, 0o731],
+    [0o750, 0o710],
+    [0o700, 0o700],
+  ] as const) {
+    chmodSync(uploads, before);
+    await w.builtIn.checkAttachments("web", "agent.open.before");
+    assert.equal(mode(), after, octalMode(before));
+  }
+  assert.equal(existsSync(join(w.paseoHome, "paseo-attachments")), false);
+  assert.deepEqual(await w.builtIn.attachmentsOld(["web"]), []);
+});
+
+test("B29: outside box mode a box made before the first file was attached mounts the uploads folder too; a link in its place is neither followed nor changed nor mounted", async () => {
+  const w = world();
+  w.project("web");
+  const uploads = join(w.paseoHome, "uploads");
+  const mount = `--volume=${uploads}:${uploads}:ro`;
+  const run = () => w.podmanRuns().find((argv) => argv[0] === "run" && !argv.includes("--rm"))!;
+  rmSync(uploads, { recursive: true });
+  assert.equal((await w.act({ action: "new", name: "web", project: "prj_web" })).state, "done");
+  assert.ok(run().includes(mount));
+  assert.equal(lstatSync(uploads).mode & 0o044, 0);
+
+  const elsewhere = join(w.root, "elsewhere");
+  mkdirSync(elsewhere);
+  chmodSync(elsewhere, 0o755);
+  rmSync(uploads, { recursive: true });
+  symlinkSync(elsewhere, uploads);
+  await w.builtIn.checkAttachments("web", "agent.open.before");
+  assert.equal((await w.act({ action: "renew", name: "web" })).state, "done");
+  assert.ok(!run().includes(mount));
+  assert.equal(lstatSync(elsewhere).mode & 0o7777, 0o755);
+  assert.ok(w.logs.includes("box new: Paseo's uploads folder is a link, no box mounts it"), w.logs.join("\n"));
+});
+
+test("B29: outside box mode a start leaves a link in place of Paseo's uploads folder as it is, and the log says so; where there is none, it makes none", async () => {
+  const w = world();
+  w.project("web");
+  const uploads = join(w.paseoHome, "uploads");
+  assert.equal((await w.act({ action: "new", name: "web", project: "prj_web" })).state, "done");
+  rmSync(uploads, { recursive: true });
+  const before = w.logs.length;
+  await w.builtIn.checkAttachments("web", "agent.open.before");
+  assert.equal(existsSync(uploads), false);
+  assert.deepEqual(w.logs.slice(before), []);
+  const elsewhere = join(w.root, "elsewhere");
+  mkdirSync(elsewhere);
+  chmodSync(elsewhere, 0o755);
+  symlinkSync(elsewhere, uploads);
+  await w.builtIn.checkAttachments("web", "agent.open.before");
+  assert.equal(lstatSync(elsewhere).mode & 0o7777, 0o755);
+  assert.deepEqual(w.logs.slice(before), ["agent.open.before: Paseo's uploads folder is a link"]);
+});
+
+test("B29: outside box mode the log says that every box can list Paseo's uploads where the folder keeps its mode", async (t) => {
   const w = world();
   w.project("web");
   const uploads = join(w.paseoHome, "uploads");
   chmodSync(uploads, 0o755);
-  assert.equal((await w.act({ action: "new", name: "web", project: "prj_web" })).state, "done");
-  await w.builtIn.checkAttachments("web", "agent.open.before");
-  assert.equal(lstatSync(uploads).mode & 0o7777, 0o755);
-  assert.equal(existsSync(join(w.paseoHome, "paseo-attachments")), false);
-  assert.deepEqual(await w.builtIn.attachmentsOld(["web"]), []);
+  // A file system without modes of its own takes the call and keeps the mode; one of another kind refuses it.
+  for (const answer of [() => Promise.resolve(), () => Promise.reject(new Error("EPERM"))]) {
+    t.mock.method(fsPromises, "chmod", answer);
+    syncBuiltinESMExports();
+    const before = w.logs.length;
+    try {
+      await w.builtIn.checkAttachments("web", "agent.open.before");
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(w.logs.slice(before), [
+      "agent.open.before: Paseo's uploads folder keeps mode 0755, so every box can list it",
+    ]);
+  }
+  // Open to the group alone it is closed to the boxes.
+  chmodSync(uploads, 0o750);
+  t.mock.method(fsPromises, "chmod", () => Promise.resolve());
+  syncBuiltinESMExports();
+  const before = w.logs.length;
+  try {
+    await w.builtIn.checkAttachments("web", "agent.open.before");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(w.logs.slice(before), []);
 });
 
 /** A `BuiltInBoxes` of the world `w` whose launches get the CA file `ca`, with its own log. */
