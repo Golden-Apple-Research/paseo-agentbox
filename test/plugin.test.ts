@@ -814,9 +814,11 @@ test("Check Again never passes the list from before off as new: it waits for its
   const gates: Array<() => void> = [];
   const revokes: Array<() => void> = [];
   let holdRevokes = false;
+  let failing = false;
   class Held extends InfisicalClient {
     override async listServices(signal?: AbortSignal) {
       await new Promise<void>((resolve) => gates.push(resolve));
+      if (failing) throw new Error("no answer");
       return super.listServices(signal);
     }
     override async revokeSession(id: string, signal?: AbortSignal) {
@@ -836,9 +838,9 @@ test("Check Again never passes the list from before off as new: it waits for its
         }),
     },
   );
-  /** Check Again, whose read (the `nth`) Infisical does not answer for `ms`. */
-  const heldFor = async (nth: number, ms: number) => {
-    const asked = h.rpc("agentbox.catalog", { refresh: true });
+  /** Check Again, or a tab's own read, whose read (the `nth`) Infisical does not answer for `ms`. */
+  const heldFor = async (nth: number, ms: number, input: { refresh?: boolean } = { refresh: true }) => {
+    const asked = h.rpc("agentbox.catalog", input);
     asked.catch(() => undefined);
     await until(() => gates.length === nth, "Infisical is asked");
     advance(ms);
@@ -857,7 +859,64 @@ test("Check Again never passes the list from before off as new: it waits for its
     [unanswered.services.map((s: { name: string }) => s.name), unanswered.error, unanswered.failure],
     [["test-new"], "Infisical did not answer in time", { kind: "unreachable", status: null }],
   );
-  gates[2]!();
+  assert.deepEqual(
+    [answer.waiting, unanswered.waiting],
+    [false, true],
+    "the app asks again on its own until it is known",
+  );
+  /** Lets the read under way end with `more` further services, and waits until the app is told of them. */
+  const ends = async (nth: number, more: number) => {
+    mock.services = [
+      mock.services[0]!,
+      ...Array.from({ length: more }, (_, i) => ({ name: `more-${i}`, hostPattern: "m.example" })),
+    ];
+    gates[nth - 1]!();
+    await until(async () => (await h.rpc("agentbox.catalog", {})).services.length === 1 + more, "the list is there");
+  };
+  await ends(3, 1);
+
+  // A tab's own read of a list older than a minute: it gets the one from before, and that a newer one is still awaited.
+  advance(61_000);
+  const kept = await (await heldFor(4, 10_000, {})).asked;
+  assert.deepEqual([kept.services.length, kept.error, kept.waiting], [2, null, true]);
+  await ends(4, 2);
+  assert.equal((await h.rpc("agentbox.catalog", {})).waiting, false);
+
+  // Check Again behind a tab's own read: that one's list is there soon, and still the press's own is awaited.
+  advance(61_000);
+  await (
+    await heldFor(5, 10_000, {})
+  ).asked;
+  const press = h.rpc("agentbox.catalog", { refresh: true });
+  gates[4]!();
+  await until(() => gates.length === 6, "the press's own read begins");
+  advance(20_000);
+  assert.equal((await press).error, "Infisical did not answer in time");
+  const beside = await h.rpc("agentbox.catalog", {});
+  assert.deepEqual([beside.error, beside.waiting], [null, true]);
+  failing = true;
+  gates[5]!();
+  await until(async () => (await h.rpc("agentbox.catalog", {})).error !== null, "the press's read failed");
+  assert.equal((await h.rpc("agentbox.catalog", {})).waiting, false);
+
+  // The error of the last read stands until the next one, which takes long, is through.
+  advance(61_000);
+  const again = await (await heldFor(7, 10_000, {})).asked;
+  assert.ok(again.error !== null && again.waiting, JSON.stringify(again));
+  // It fails right after that answer: the app, which asks once more 3 seconds later, is told so, and no new read begins
+  // for that, which would last as long and have the app ask for good.
+  gates[6]!();
+  await until(async () => !(await h.rpc("agentbox.catalog", {})).waiting, "the press's read failed");
+  advance(3_000);
+  const failed = await h.rpc("agentbox.catalog", {});
+  assert.deepEqual([failed.error !== null, failed.waiting, gates.length], [true, false, 7]);
+  advance(3_000);
+  failing = false;
+  void h.rpc("agentbox.catalog", {}).catch(() => undefined);
+  await until(() => gates.length === 8, "a tab opened later has it read again");
+  await ends(8, 1);
+  const known = await h.rpc("agentbox.catalog", {});
+  assert.deepEqual([known.error, known.waiting], [null, false]);
 
   // A changed connection whose old sessions are still being revoked: the old one's list is not the new one's either.
   assert.ok(sessionOf(await h.runHook("agent.open.before", { request: openIn() })));
@@ -867,7 +926,9 @@ test("Check Again never passes the list from before off as new: it waits for its
   const changing = h.rpc("agentbox.catalog", { refresh: true });
   await new Promise((resolve) => setImmediate(resolve));
   advance(20_000);
-  assert.equal((await changing).error, "Infisical did not answer in time");
+  const overdue = await changing;
+  assert.deepEqual([overdue.error, overdue.waiting], ["Infisical did not answer in time", true]);
+  assert.equal((await h.rpc("agentbox.catalog", {})).waiting, true, "until the change is over");
   holdRevokes = false;
   revokes.forEach((go) => go());
   await stopOnManualClock(stop, advance);
@@ -2192,27 +2253,52 @@ test("review 3: an old connection's check for leftovers that cannot log in says 
 });
 
 test("review 3: a panel revoke does not hold up starts in other projects", async () => {
-  const { h, stop, logs } = start({ defaultServices: ["test-b"] }, { hookBudgetMs: 400 });
-  await settle();
-  assert.ok(
-    sessionOf(await h.runHook("agent.open.before", { request: openIn({ agentId: "b1", workspaceId: "ws-b" }) })),
+  // The plugin's time moves only when this test says so: how long this machine takes for a start counts for nothing.
+  const { clock, advance } = manualClock();
+  let answer: (() => void) | null = null;
+  let hangs = false;
+  class Held extends InfisicalClient {
+    override async createSession(input: Parameters<InfisicalClient["createSession"]>[0], signal?: AbortSignal) {
+      if (hangs) await new Promise<void>((resolve) => (answer = resolve));
+      return super.createSession(input, signal);
+    }
+  }
+  const { h, stop, logs } = start(
+    { defaultServices: ["test-b"] },
+    {
+      time: clock,
+      hookBudgetMs: 400,
+      createApi: (s: any) =>
+        new Held({
+          baseUrl: s.infisicalUrl,
+          projectId: s.projectId,
+          readCredentials: async () => ({ id: CLIENT_ID, secret: CLIENT_SECRET }),
+        }),
+    },
   );
-  mock.delays = { "/api/v1/agent-vault/sessions": 1000 }; // Infisical hangs on prj-a's session request
+  await settle();
+  const startB = (agentId: string) =>
+    h.runHook("agent.open.before", { request: openIn({ agentId, workspaceId: "ws-b" }) });
+  assert.ok(sessionOf(await startB("b1")));
+  hangs = true; // Infisical hangs on prj-a's session request.
   const a1 = h.runHook("agent.open.before", { request: openIn({ agentId: "a1" }) });
-  await sessionAsked(2);
-  const t0 = Date.now();
-  const revoke = h.rpc("agentbox.revoke", { projectId: "prj-a" }).then((r: unknown) => ({ r, ms: Date.now() - t0 }));
+  await until(() => answer !== null, "prj-a's session is asked for");
+  let revoked: unknown = null;
+  const revoke = h.rpc("agentbox.revoke", { projectId: "prj-a" }).then((r: unknown) => (revoked = r));
   await settle(50);
   // prj-b has a valid session; it needs no Infisical call.
-  const b2 = await h.runHook("agent.open.before", { request: openIn({ agentId: "b2", workspaceId: "ws-b" }) });
-  assert.ok(sessionOf(b2), `prj-b got no session: ${logs.filter((l) => l.includes("ws-b")).join("; ")}`);
+  let opened: Awaited<ReturnType<typeof startB>> | null = null;
+  void startB("b2").then((b2) => (opened = b2));
+  await until(() => opened !== null, "prj-b's start is held up by nothing");
+  assert.ok(sessionOf(opened), `prj-b got no session: ${logs.filter((l) => l.includes("ws-b")).join("; ")}`);
+  assert.equal(revoked, null, "the revoke waits for prj-a's session request");
+  advance(400);
   assert.equal(sessionOf(await a1), undefined, "prj-a's start ran out of time");
-  const { r, ms } = await revoke;
-  assert.ok(ms >= 800, "the revoke waited for prj-a's session request");
-  assert.deepEqual(r, { revoked: 1, failed: 0 });
-  mock.delays = {};
+  assert.equal(revoked, null, "the revoke still waits for it");
+  answer!();
+  assert.deepEqual(await revoke, { revoked: 1, failed: 0 });
   assert.equal(mock.activeSessions().length, 1, "only prj-b's session is left");
-  await stop();
+  await stopOnManualClock(stop, advance);
 });
 
 test("review 3: a session Infisical still accepts is revoked although the plugin no longer uses it", async () => {

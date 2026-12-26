@@ -39,6 +39,8 @@ export function failureOf(error: unknown): CatalogFailure {
 export class Catalog {
   private services: CatalogService[] = [];
   private fetchedAt: number | null = null;
+  /** When the last read failed; null after one that worked. */
+  private failedAt: number | null = null;
   private error: LogText | null = null;
   private failure: CatalogFailure | null = null;
   private readonly reads: SharedRead<CatalogService[]>;
@@ -56,12 +58,14 @@ export class Catalog {
         (services) => {
           this.services = services;
           this.fetchedAt = this.now();
+          this.failedAt = null;
           this.error = null;
           this.failure = null;
           this.onRead(services);
           return services;
         },
         (error: unknown) => {
+          this.failedAt = this.now();
           this.error = errorText(error);
           this.failure = failureOf(error);
           throw error;
@@ -72,6 +76,18 @@ export class Catalog {
 
   snapshot(): CatalogSnapshot {
     return { services: this.services, fetchedAt: this.fetchedAt, error: this.error, failure: this.failure };
+  }
+
+  /** Whether a read is under way or waits for its turn, so the snapshot is not the last word. */
+  get busy(): boolean {
+    return this.reads.busy;
+  }
+
+  /** Whether no read goes on and the last one failed less than `ms` ago, so its error still stands. */
+  failedWithin(ms: number): boolean {
+    if (this.busy || this.failedAt === null) return false;
+    const ago = this.now() - this.failedAt;
+    return ago >= 0 && ago < ms;
   }
 
   /** Returns a list no older than `maxAgeMs`, reading when needed. Throws when none is available. */

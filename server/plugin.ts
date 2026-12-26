@@ -88,6 +88,11 @@ const HOOK_BUDGET_MS = 10_000;
  */
 const REFRESH_MS = 20_000;
 /**
+ * How long the error of a failed read of the services answers a tab's own read: past the few seconds after which a tab
+ * that was told the read goes on asks again (`askAgainMs` in client/service-list.ts).
+ */
+const FAILED_READ_STANDS_MS = 5_000;
+/**
  * The shares of the request budget (`HookShare`) of the vault's hooks. A launch's hook waits at most
  * `HOOK_BUDGET_MS` for its session and, for an agent, side by side with it, `OPEN_ACCOUNT_MS` for the
  * Claude account (its settings read, workspace lookup, model lookup and checks); its share leaves
@@ -141,7 +146,7 @@ export interface PluginDeps {
    */
   timeLimit?: (ms: number, purpose: TimeLimitPurpose) => AbortSignal | undefined;
   /** Replaces the request of the Claude account usage check, for tests. */
-  claudeProbe?: (url: string, signal?: AbortSignal) => Promise<CheckAnswer>;
+  claudeProbe?: (url: string, signal?: AbortSignal, model?: string) => Promise<CheckAnswer>;
   /** Called after each await of a Claude account decision about an agent (`ClaudeDeps.awaited`), for tests. */
   claudeAwaited?: (step: string) => void | Promise<void>;
   /** Replaces the Switchboard part, for tests. */
@@ -926,27 +931,36 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
           changes.idle().then(() => connection?.vault?.catalog.refresh()),
           timeout(logLine`Infisical did not answer in time`),
         );
-      else if (connection?.vault)
+      // A read that failed just after this tab was told to ask again is its answer: a new one would last as long, and have
+      // the tab ask for good.
+      else if (connection?.vault && !connection.vault.catalog.failedWithin(FAILED_READ_STANDS_MS))
         await stop.within(
           hookBudget,
           connection.vault.catalog.get(60_000),
           timeout(logLine`Infisical did not answer within 10 s`),
         );
     } catch {
-      // The snapshot carries the error, but for a refresh still under way.
-      unanswered = refresh === true;
+      // The snapshot carries the error, but for a read still under way.
+      unanswered = true;
     }
     // The connection as it is now: it may have changed during the read.
     const current = connection;
     const problems = current ? connectionProblems(current.settings) : ["The settings are not loaded yet"];
     const snap = current?.vault?.catalog.snapshot();
-    // The list from before is not passed off as read anew. Before the first list the app asks again by itself.
-    const late = unanswered && current?.vault === asked && snap?.error === null && snap.fetchedAt !== null;
+    const failed = (snap?.error ?? null) !== null;
+    const first = (snap?.fetchedAt ?? null) === null;
+    // Not known yet, so the app asks again by itself: neither a list nor an error so far, or a read still goes on,
+    // whoever asked for it, or a change of the connection, whose list or error takes the place of this one's.
+    const underWay = changes.busy || current?.vault?.catalog.busy === true;
+    const waiting = problems.length === 0 && ((first && !failed) || underWay);
+    // Whoever asked for the list anew is not given the one from before as if it were that.
+    const late = refresh === true && unanswered && !failed && !first && current?.vault === asked;
     return {
       services: snap?.services ?? [],
       fetchedAt: snap?.fetchedAt ? new Date(snap.fetchedAt).toISOString() : null,
       error: late ? logLine`Infisical did not answer in time` : (snap?.error ?? null),
       failure: late ? { kind: "unreachable" as const, status: null } : (snap?.failure ?? null),
+      waiting,
       configProblems: problems,
       hostId: manager.hostId,
     };

@@ -24,6 +24,7 @@ const list = (hostId: string): CatalogResult => ({
   fetchedAt: "2026-12-23T11:59:00.000Z",
   error: null,
   failure: null,
+  waiting: false,
   configProblems: [],
   hostId,
 });
@@ -242,13 +243,144 @@ test("a tab's own read of the service list that began before Check Again does no
   client.clear();
 });
 
-test("the service list is asked for again while Infisical has not answered yet, as its first read can take longer than the plugin waits for it; not once it is there, failed or can't be read", () => {
+/** A tab that shows the service list: what it asks the plugin for is answered by hand, with what the plugin has by then. */
+function listTab(client: QueryClient, plugin: { has: CatalogResult }) {
+  const out: (() => void)[] = [];
+  const observer = new QueryObserver(client, {
+    queryKey: CATALOG_KEY,
+    retry: false,
+    queryFn: () => {
+      // The plugin answers at once; how long the answer is on its way is up to the test.
+      const answer = plugin.has;
+      return new Promise<CatalogResult>((resolve) => out.push(() => resolve(answer)));
+    },
+  });
+  const shown: string[] = [];
+  const close = observer.subscribe(({ data }) => {
+    if (data && data.hostId !== shown.at(-1)) shown.push(data.hostId);
+  });
+  return { shown, close, asked: () => out.length, arrives: () => out.at(-1)!(), read: () => void observer.refetch() };
+}
+
+test("a Check Again whose answer comes late takes no place of a list the tab read meanwhile, whether that one is there already or still on its way", async () => {
+  const failed = {
+    ...list("failed"),
+    error: "Infisical did not answer",
+    failure: { kind: "unreachable", status: null },
+  };
+  for (const there of [true, false]) {
+    const client = new QueryClient();
+    const plugin = { has: list("before") };
+    const tab = listTab(client, plugin);
+    tab.arrives();
+    await until(() => tab.shown.length === 1, "the first list");
+    let late!: () => void;
+    // The plugin has answered that Infisical did not; the answer is still on its way when the tab reads by itself.
+    const again = readAgain(
+      client,
+      [CATALOG_KEY],
+      () => new Promise((resolve) => (late = () => resolve(failed as CatalogResult))),
+    );
+    plugin.has = list("latest");
+    tab.read();
+    if (there) {
+      tab.arrives();
+      await until(() => tab.shown.at(-1) === "latest", "the tab's own list");
+    }
+    late();
+    // Which of the two is newer can't be told here, so the plugin is asked once more.
+    await until(() => tab.asked() === 3, "the plugin asked once more");
+    tab.arrives();
+    await again;
+    assert.deepEqual(tab.shown, ["before", "latest"], `there: ${there}`);
+    assert.equal(readFailed(client, [CATALOG_KEY]), false);
+    tab.close();
+    client.clear();
+  }
+});
+
+test("the list the plugin still had takes no place of what Check Again read, also when the tab asked for it meanwhile", async () => {
+  for (const first of ["the tab's", "Check Again's"]) {
+    const client = new QueryClient();
+    const plugin = { has: list("before") };
+    const tab = listTab(client, plugin);
+    tab.arrives();
+    await until(() => tab.shown.length === 1, "the first list");
+    let read!: () => void;
+    const again = readAgain(client, [CATALOG_KEY], () => new Promise((resolve) => (read = () => resolve(plugin.has))));
+    // Infisical has not answered yet, so the plugin hands out the list of the last minute.
+    tab.read();
+    if (first === "the tab's") tab.arrives();
+    plugin.has = list("fresh");
+    read();
+    await until(() => tab.asked() === 3, "the plugin asked once more");
+    tab.arrives();
+    await again;
+    assert.deepEqual(tab.shown, ["before", "fresh"], first);
+    tab.close();
+    client.clear();
+  }
+});
+
+test("Check Again in a tab that has no list yet: an answer of its own read that is still on its way does not take the place of what the plugin says then", async () => {
+  const client = new QueryClient();
+  const plugin = { has: list("before") };
+  let read!: () => void;
+  const again = readAgain(client, [CATALOG_KEY], () => new Promise((resolve) => (read = () => resolve(plugin.has))));
+  const tab = listTab(client, plugin);
+  plugin.has = list("fresh");
+  read();
+  await until(() => tab.asked() === 2, "the plugin asked once more");
+  tab.arrives();
+  await again;
+  assert.deepEqual(tab.shown, ["fresh"]);
+  tab.close();
+  client.clear();
+});
+
+test("Check Again whose answer is lost, though the plugin read the list, says nothing of a failure beside that list", async () => {
+  const client = new QueryClient();
+  const plugin = { has: list("before") };
+  const tab = listTab(client, plugin);
+  tab.arrives();
+  await until(() => tab.shown.length === 1, "the first list");
+  plugin.has = { ...list("fresh"), fetchedAt: "2026-12-23T12:01:00.000Z" };
+  const again = readAgain(client, [CATALOG_KEY], () => Promise.reject(new Error("the connection dropped")));
+  await until(() => tab.asked() === 2, "the plugin asked as the tab does");
+  tab.arrives();
+  assert.equal(readFailed(client, [CATALOG_KEY], await again), false);
+  assert.deepEqual(tab.shown, ["before", "fresh"]);
+  tab.close();
+  client.clear();
+});
+
+test("Check Again says that not everything could be read when it never reached the plugin, also where the list from before comes back; until another list is there", async () => {
+  const client = new QueryClient();
+  const plugin = { has: list("before") };
+  const tab = listTab(client, plugin);
+  tab.arrives();
+  await until(() => tab.shown.length === 1, "the first list");
+  const again = readAgain(client, [CATALOG_KEY], () => Promise.reject(new Error("no daemon")));
+  await until(() => tab.asked() === 2, "the plugin asked as the tab does");
+  tab.arrives();
+  const kept = await again;
+  assert.equal(readFailed(client, [CATALOG_KEY]), false, "the tab's own read went through");
+  assert.equal(readFailed(client, [CATALOG_KEY], kept), true);
+  plugin.has = { ...list("next"), fetchedAt: "2026-12-23T12:01:00.000Z" };
+  tab.read();
+  tab.arrives();
+  await until(() => tab.shown.at(-1) === "next", "a list read since");
+  assert.equal(readFailed(client, [CATALOG_KEY], kept), false);
+  assert.equal(await readAgain(client, [CATALOG_KEY], async () => list("anew")), null);
+  tab.close();
+  client.clear();
+});
+
+test("the service list is asked for again while the plugin still waits for Infisical, whose answer can take longer than the plugin's; not once it is there, failed or can't be read", () => {
   const listed = list("host-a");
-  const waiting = askAgainMs({ ...listed, fetchedAt: null });
+  const waiting = askAgainMs({ ...listed, waiting: true });
   assert.ok(typeof waiting === "number" && waiting >= 1_000 && waiting <= 10_000, `${waiting}`);
   assert.equal(askAgainMs(listed), false);
-  assert.equal(askAgainMs({ ...listed, fetchedAt: null, error: "Infisical did not answer" }), false);
-  assert.equal(askAgainMs({ ...listed, fetchedAt: null, configProblems: ["Set the proxy URL"] }), false);
   // No answer of the plugin yet: the first one is still out.
   assert.equal(askAgainMs(undefined), false);
 });

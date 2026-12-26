@@ -80,6 +80,13 @@ const modelChecksSchema = z
   .strict();
 
 /**
+ * The gateway address the checks are made at, and since when: a check from before is of another one (0: none is known to
+ * be). In a file of its own (`claude-gateway.json`), so an earlier plugin version still reads the other two after going
+ * back.
+ */
+const gatewaySchema = z.object({ version: z.literal(1), gatewayUrl: z.string().max(512), since: z.number() }).strict();
+
+/**
  * `claude-accounts.json` in the plugin's data folder. A record that cannot be read is set aside
  * (the log says why): it holds no decision about access, only checks that the next round makes
  * again, and switches the page shows. Writes run one after another.
@@ -88,9 +95,13 @@ export class ClaudeStore {
   readonly path: string;
   readonly waitingPath: string;
   readonly modelChecksPath: string;
+  readonly gatewayPath: string;
   private record: Record_ = { version: 1, readings: {}, overrides: {}, switches: [] };
   private waitingAgents: Record<string, Waiting> = {};
   private modelReadings: Record<string, Record<string, Reading[]>> = {};
+  /** The address the checks here were made at (`gatewaySchema`); null when that isn't known. */
+  private gateway: z.output<typeof gatewaySchema> | null = null;
+  private gatewayUnsaved = false;
   /** Whether the last write of the waiting agents failed, so the file is older than the record here. */
   private waitingUnsaved = false;
   /** Whether that write is to be tried again. */
@@ -106,6 +117,7 @@ export class ClaudeStore {
     this.path = join(folder.dir, "claude-accounts.json");
     this.waitingPath = join(folder.dir, "claude-waiting.json");
     this.modelChecksPath = join(folder.dir, "claude-model-checks.json");
+    this.gatewayPath = join(folder.dir, "claude-gateway.json");
   }
 
   async load(): Promise<void> {
@@ -114,6 +126,14 @@ export class ClaudeStore {
       (await this.read(this.waitingPath, waitingSchema, "agents waiting for a Claude account")) ?? {};
     this.modelReadings =
       (await this.read(this.modelChecksPath, modelChecksSchema, "earlier checks with agents' models"))?.readings ?? {};
+    this.gateway = await this.read(this.gatewayPath, gatewaySchema, "the address of the earlier checks");
+    const since = this.gateway?.since ?? 0;
+    const ofIt = (byName: Record<string, Reading[]>) =>
+      Object.fromEntries(Object.entries(byName).map(([key, list]) => [key, list.filter(({ at }) => at >= since)]));
+    this.record = { ...this.record, readings: ofIt(this.record.readings) };
+    this.modelReadings = Object.fromEntries(
+      Object.entries(this.modelReadings).map(([account, models]) => [account, ofIt(models)]),
+    );
   }
 
   private async read<T>(path: string, schema: z.ZodType<T>, what: string): Promise<T | null> {
@@ -166,6 +186,31 @@ export class ClaudeStore {
     }
     this.modelReadings = next;
     return this.saveModelChecks();
+  }
+
+  /**
+   * Whose checks are kept from now on, `now`: those made at `gatewayUrl`. The ones of another address say nothing of this
+   * one's accounts and are dropped in the same run of code. They stay when it isn't known where they were made, as after
+   * the update from a version that did not note it. Answers whether there was another address.
+   */
+  keepGateway(gatewayUrl: string, now: number): boolean {
+    if (gatewayUrl === this.gateway?.gatewayUrl) return false;
+    const moved = this.gateway !== null;
+    const made = [
+      ...Object.values(this.record.readings),
+      ...Object.values(this.modelReadings).flatMap((models) => Object.values(models)),
+    ];
+    // Later than each check there is, also one of this very moment or from before the clock was set back.
+    const since = moved ? made.flat().reduce((latest, { at }: Reading) => Math.max(latest, at + 1), now) : 0;
+    this.gateway = { version: 1, gatewayUrl, since };
+    this.gatewayUnsaved = true;
+    if (moved) {
+      this.record = { ...this.record, readings: {} };
+      this.modelReadings = {};
+      void this.save();
+      void this.saveModelChecks();
+    } else void this.turn(this.gatewayPath, () => this.saveGateway());
+    return moved;
   }
 
   /** Drops the checks of accounts no longer listed. */
@@ -255,16 +300,22 @@ export class ClaudeStore {
     if (this.waitingUnsaved) await this.saveWaiting();
   }
 
+  /** Writes the waiting agents; a write that fails is tried again (`saveWaitingAgain`). */
   private saveWaiting(): Promise<void> {
-    return this.write(this.waitingPath, () => this.waitingAgents);
-  }
-
-  private save(): Promise<void> {
-    return this.write(this.path, () => this.record);
-  }
-
-  private saveModelChecks(): Promise<void> {
-    return this.write(this.modelChecksPath, () => ({ version: 1, readings: this.modelReadings }));
+    let failedBefore = false;
+    return this.turn(
+      this.waitingPath,
+      async () => {
+        [failedBefore, this.waitingUnsaved] = [this.waitingUnsaved, true];
+        await this.put(this.waitingPath, this.waitingAgents);
+        this.waitingUnsaved = false;
+      },
+      (say) => {
+        // Said once, however often it is tried again.
+        if (!failedBefore) say();
+        this.saveWaitingAgain();
+      },
+    );
   }
 
   /**
@@ -280,20 +331,45 @@ export class ClaudeStore {
     });
   }
 
-  /** Writes `content()` as it is when the write's turn comes; writes run one after another. */
-  private write(path: string, content: () => unknown): Promise<void> {
-    const waiting = path === this.waitingPath;
-    let failedBefore = false;
-    const next = this.chain.then(async () => {
-      if (waiting) [failedBefore, this.waitingUnsaved] = [this.waitingUnsaved, true];
-      await this.folder.write(path, JSON.stringify(content()) + "\n", 0o600);
-      if (waiting) this.waitingUnsaved = false;
+  private save(): Promise<void> {
+    return this.saveChecks(this.path, () => this.record);
+  }
+
+  private saveModelChecks(): Promise<void> {
+    return this.saveChecks(this.modelChecksPath, () => ({ version: 1, readings: this.modelReadings }));
+  }
+
+  /** Writes a file with checks, `content()` as it is when the write's turn comes. */
+  private saveChecks(path: string, content: () => unknown): Promise<void> {
+    return this.turn(path, async () => {
+      // First, and without it no checks either: so a start can tell the ones on disk that are of another address.
+      await this.saveGateway();
+      await this.put(path, content());
     });
-    this.chain = next.catch((error: unknown) => {
-      // Said once, however often it is tried again.
-      if (!failedBefore) this.log(logLine`could not write ${outside(path)}: ${failure(error)}`);
-      if (waiting) this.saveWaitingAgain();
-    });
+  }
+
+  /** Writes the address the checks are made at, unless its file holds it. Only in a turn of the writes. */
+  private async saveGateway(): Promise<void> {
+    while (this.gatewayUnsaved) {
+      const written = this.gateway;
+      await this.put(this.gatewayPath, written);
+      if (this.gateway === written) this.gatewayUnsaved = false;
+    }
+  }
+
+  private put(path: string, record: unknown): Promise<void> {
+    return this.folder.write(path, JSON.stringify(record) + "\n", 0o600);
+  }
+
+  /**
+   * Runs `work`, a write of `path`, once those before it have ended. When it fails `failed` decides about the log line:
+   * `say` writes it.
+   */
+  private turn(path: string, work: () => Promise<void>, failed = (say: () => void) => say()): Promise<void> {
+    const next = this.chain.then(work);
+    this.chain = next.catch((error: unknown) =>
+      failed(() => this.log(logLine`could not write ${outside(path)}: ${failure(error)}`)),
+    );
     return this.chain as Promise<void>;
   }
 }
