@@ -1230,6 +1230,9 @@ copy to `LIB/kept` (closed to others) and names it. Any other `PASEO_HOME` goes 
 that cannot be, or the copy may be in part, it refuses and removes nothing. For a power cut each note and each copy is
 on the disk before the step that relies on it. A box made, or started, after the old daemon runs again is never removed
 or stopped by a run after the cut.
+`on` has the same order: its state and the files `off` runs are on the disk before box mode's files take their place,
+Paseo's files from before the patch before their folder gets its name and the patch writes, the list of the boxes there are before it gets its name, and
+the copy of `PASEO_HOME` before it gets the name of the whole one and before anything in `PASEO_HOME` changes.
 *Rest window:* at its end `off` renames `LIB/state` away and removes it with box mode's files; cut off there, everything
 is back, and files of box mode may stay in `LIB`. A real power cut is not tested, only the order of the calls.
 *Limits (the data stays whole in one of the folders):* a disk not connected whose empty mount point is the folder
@@ -1239,7 +1242,10 @@ offers, ends without a `PASEO_HOME`.
 
 **Test:**
 
-- "setup B189: off cut off at any step and run again puts PASEO_HOME back whole and names the folder aside, with it on …
+- "apply-patch: --backup has its folder under its name only once each file in it is on the disk, and that before the first of Paseo's is written" in
+  `test/box-mode-apply-patch.test.ts`
+- "setup B189: on has what off puts PASEO_HOME back from on the disk before it changes PASEO_HOME", "setup B189: off cut
+  off at any step and run again puts PASEO_HOME back whole and names the folder aside, with it on …
   file system", "setup B189: off without the room for the copy beside PASEO_HOME refuses, naming both sizes, and changes
   nothing", "setup B189: a box made after off was cut off at its end stays, also when off runs again or an on after it
   fails", "setup B189: off run again whose copy beside PASEO_HOME is gone puts the whole one back, and

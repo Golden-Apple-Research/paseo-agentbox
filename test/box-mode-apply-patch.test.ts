@@ -494,6 +494,41 @@ test("apply-patch: --backup keeps each file as it was, so copying them back undo
   );
 });
 
+test("apply-patch: --backup has its folder under its name only once each file in it is on the disk, and that before the first of Paseo's is written", () => {
+  const dir = server();
+  const backup = join(tempDir("apply-patch-backup-"), "files");
+  dirs.push(dirname(backup));
+  // Notes each file put on the disk, and each written, in their order.
+  const watch = `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const { openSync, fsyncSync, renameSync, writeFileSync } = fs;
+const opened = new Map();
+fs.openSync = (path, ...more) => {
+  const fd = openSync(path, ...more);
+  opened.set(fd, path);
+  return fd;
+};
+fs.fsyncSync = (fd) => (fsyncSync(fd), console.log("disk " + opened.get(fd)));
+fs.renameSync = (from, to) => (renameSync(from, to), console.log("name " + to));
+fs.writeFileSync = (path, ...more) => (console.log("write " + path), writeFileSync(path, ...more));
+syncBuiltinESMExports();`;
+  const r = spawnSync(
+    process.execPath,
+    ["--import", `data:text/javascript,${encodeURIComponent(watch)}`, APPLY_PATCH, "--backup", backup, dir],
+    { encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const calls = r.stdout.split("\n");
+  const named = calls.indexOf(`name ${backup}`);
+  assert.ok(named >= 0, r.stdout);
+  const missing = PATCHED_FILES.filter(
+    (file) => !calls.slice(0, named).includes(`disk ${join(`${backup}.new`, file)}`),
+  );
+  assert.deepEqual(missing, [], r.stdout);
+  const written = calls.findIndex((call) => call.startsWith("write "));
+  assert.ok(calls.slice(named, written).includes(`disk ${dirname(backup)}`), r.stdout);
+});
+
 test("apply-patch: a write that fails leaves the allocator unpatched, so the starter does not take a half-patched Paseo", () => {
   const dir = server();
   const before = readFileSync(join(dir, "dist", "server", PATCHED_FILES[0]!), "utf8");
