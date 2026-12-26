@@ -666,7 +666,9 @@ test("B20: however many actions come, the finished jobs kept never exceed the ca
           const [name, end] = [...running][s.which % running.size]!;
           running.delete(name);
           end({ ok: true, code: s.code, stdout: "", stderr: "" });
-          await tick();
+          // A start that worked also reads the box's record before its job ends.
+          const listed = () => actions.list().find((j) => j.name === name)?.state;
+          await until(() => listed() !== "running", `the job of ${name} ended`, { everyMs: 0 });
           ended.set(name, { seq: ++seq, at: clock });
         } else if (s.op === "wait") {
           clock += s.ms;
@@ -810,10 +812,11 @@ test("B27: the list is Podman's boxes in the box list's form, with no log line",
     join(dir, "podman-ps.json"),
     JSON.stringify([
       container("web", port("web", "47100")),
-      container("db", { State: "exited", ImageID: "f".repeat(64), ...port("db", "47199") }),
-      // A preview port label outside PREVIEW_PORTS, or not written as the plugin writes one, gives no preview.
+      container("db", { State: "exited", ImageID: "f".repeat(64), ...port("db", "27599") }),
+      // A preview port label outside the first ports' ranges, or not written as the plugin writes one, gives no preview.
       container("low", port("low", "47099")),
       container("high", port("high", "47200")),
+      container("further", port("further", "27499")),
       container("zero", port("zero", "047100")),
       container("space", port("space", " 47100")),
       container("num", port("num", 47100)),
@@ -841,9 +844,9 @@ test("B27: the list is Podman's boxes in the box list's form, with no log line",
       name: "db",
       state: "exited",
       imageCurrent: false,
-      preview: "http://127.0.0.1:47199/",
+      preview: "http://127.0.0.1:27599/",
     },
-    ...["low", "high", "zero", "space", "num", "text", "none"].map((name) => ({
+    ...["low", "high", "further", "zero", "space", "num", "text", "none"].map((name) => ({
       name,
       state: "running",
       imageCurrent: true,
@@ -1110,7 +1113,7 @@ test("B197: the setting's number is checked on the daemon: a box gets what is sa
   for (const [saved, urls] of [
     [undefined, null],
     [{ previews: 1 }, null],
-    [{ previews: 3 }, "http://127.0.0.1:47100 http://127.0.0.1:27100 http://127.0.0.1:27101"],
+    [{ previews: 3 }, "http://127.0.0.1:27500 http://127.0.0.1:27100 http://127.0.0.1:27101"],
     ...[0, 6, 2.5, "3", null].map((previews) => [{ previews }, null] as const),
   ] as const) {
     const said = JSON.stringify(saved);
@@ -1143,7 +1146,7 @@ test("B197: the setting's number is checked on the daemon: a box gets what is sa
     const answer = boxesRpc.output.parse(await h.rpc("agentbox.boxes", {}));
     assert.deepEqual(
       previewsOf(answer.boxes[0]!).map((address) => address.replace(/\/$/, "")),
-      urls?.split(" ") ?? ["http://127.0.0.1:47100"],
+      urls?.split(" ") ?? ["http://127.0.0.1:27500"],
       said,
     );
     await stop();
