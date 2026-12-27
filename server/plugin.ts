@@ -417,6 +417,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     lifetime: stop,
     // The turn an agent's reopening waited for may have been this one.
     turnEnded: () => reopener.soon(),
+    turnBegan: ({ id, workspaceId }) => {
+      if (workspaceId) reopener.turnBegan(id, workspaceId);
+    },
     log,
     data,
     probe: deps.claudeProbe,
@@ -464,6 +467,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     paseo: () => stop.paseoSeen,
     waiting: () => manager.agentsToReopen(),
     forget: (agentId) => manager.untrackAgent(agentId),
+    forgetOpen: (agentId) => manager.untrackAgent(agentId, null),
+    noteOlder: (agentId, projectId) => manager.noteOlder(agentId, projectId),
+    projectOf: async (paseo, workspaceId) => {
+      const { projectId, untrusted } = await resolveWorkspace(paseo, workspaceId);
+      return untrusted ? null : projectId;
+    },
     starts: agentStarts,
     ready: (projectId) => underStartLimit((lease) => manager.ready(projectId, lease)),
     now,
@@ -858,7 +867,15 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   // The three launch hooks: each start prepared in one order by `launches` (server/launches.ts).
   host.addHook(
     "agent.open.before",
-    ({ request }, { paseo, deadline }) => launches.prepare("agent.open.before", request, paseo, deadline),
+    async ({ request }, { paseo, deadline }) => {
+      try {
+        return await launches.prepare("agent.open.before", request, paseo, deadline);
+      } finally {
+        // Also when it is refused: the chat then goes on with the process it has.
+        if (request.reason === "refresh" && request.purpose !== "history" && request.workspaceId)
+          reopener.watch(request.agentId, request.workspaceId);
+      }
+    },
     { budgetMs: LAUNCH_SHARE_MS, boundMs: Math.max(hookBudget, OPEN_ACCOUNT_MS), closedWhenStopped },
   );
   host.addHook(

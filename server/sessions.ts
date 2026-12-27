@@ -136,6 +136,11 @@ interface ProjectState {
    * asked for its own (server/agent-starts.ts). One that asks for nothing runs with that of the open.
    */
   agents: Map<string, Map<AgentProcess | null, string>>;
+  /**
+   * The agents that go on with a process from before the plugin was loaded (server/agent-reopen.ts), whose session ended
+   * with its stop. Paseo opens each anew by itself once nothing holds it back, so nothing here does.
+   */
+  older: Set<string>;
   terminals: Map<string, number>;
   /**
    * Why each session that ended early ended, for "restart needed", kept while agents or terminals
@@ -161,6 +166,7 @@ export const ASK_IN_USE_MS = 5 * 60_000;
 export const REFUSED_AGAIN_MS = 60 * 60_000;
 const REFUSED_BY_PROXY = "the proxy refused the session";
 const EXPIRED = "the session expired";
+const STARTED_AGAIN = "the plugin was started again while something ran in the background";
 const REFUSES_ALL = logLine`The proxy refuses this project's sessions, new ones too. Check in Infisical that the proxy belongs to the Agent Vault project set here`;
 /** 4xx answers that say a gateway or server stopped waiting, not that Infisical refused. */
 const GATEWAY_GAVE_UP = new Set([408, 499]);
@@ -615,7 +621,10 @@ export class SessionManager {
    */
   trackAgent(agentId: string, by: AgentProcess | null, of: { projectId: string; sessionId: string } | null): void {
     this.untrackAgent(agentId, by);
-    if (by) this.untrackAgent(agentId, null);
+    if (by) {
+      this.untrackAgent(agentId, null);
+      this.noteOlder(agentId, null);
+    }
     if (!of) return;
     const { agents } = this.state(of.projectId);
     const sessions = agents.get(agentId) ?? new Map<AgentProcess | null, string>();
@@ -629,6 +638,13 @@ export class SessionManager {
       if (by !== undefined) sessions?.delete(by);
       if (by === undefined || sessions?.size === 0) agents.delete(agentId);
     }
+    if (by === undefined) this.noteOlder(agentId, null);
+  }
+
+  /** Records that the agent, of the project, goes on with a process from before the plugin was loaded; null, that it doesn't. */
+  noteOlder(agentId: string, projectId: string | null): void {
+    for (const { older } of this.projects.values()) older.delete(agentId);
+    if (projectId !== null) this.state(projectId).older.add(agentId);
   }
 
   trackTerminal(projectId: string, sessionId: string): void {
@@ -927,7 +943,7 @@ export class SessionManager {
       lastError: state?.lastError
         ? { message: state.lastError.message, at: new Date(state.lastError.at).toISOString() }
         : null,
-      restartNeeded: state ? this.restartNeeded(state) : null,
+      restartNeeded: state ? this.restartNeeded(projectId, state) : null,
       behind: state && connection?.vault && expanded ? this.behind(state, connection.vault.api, usable) : null,
     };
   }
@@ -937,8 +953,14 @@ export class SessionManager {
     return !s || !this.isLive(s);
   }
 
-  private restartNeeded(state: ProjectState): ProjectStatus["restartNeeded"] {
-    const agents = this.agentsWith(state, (id) => this.isDead(state, id)).length;
+  /** The agents of a project that go on with an older process and would get a session with another. */
+  private withOlder(projectId: string, { older }: ProjectState): string[] {
+    const settings = this.connection()?.settings;
+    return settings && assignedServices(settings, projectId).length > 0 ? [...older] : [];
+  }
+
+  private restartNeeded(projectId: string, state: ProjectState): ProjectStatus["restartNeeded"] {
+    const agents = this.staleAgents(projectId).length;
     let terminals = 0;
     for (const [sessionId, count] of state.terminals) if (this.isDead(state, sessionId)) terminals += count;
     if (agents === 0 && terminals === 0) return null;
@@ -947,6 +969,7 @@ export class SessionManager {
     for (const sessionId of [...usedByAgents(state), ...state.terminals.keys()]) {
       if (this.isDead(state, sessionId)) reasons.add(state.ended.get(sessionId)?.reason ?? EXPIRED);
     }
+    if (this.withOlder(projectId, state).length > 0) reasons.add(STARTED_AGAIN);
     const waiting = this.toReopen(state).filter(({ dead }) => dead).length;
     return { agents, waiting, terminals, reason: [...reasons].join(" and ") };
   }
@@ -957,14 +980,14 @@ export class SessionManager {
    */
   private behind(state: ProjectState, api: VaultApi, reach: readonly string[]): ProjectStatus["behind"] {
     const lacks = (id: string) => this.lacks(state.sessions.get(id), api, reach);
-    const agents = this.agentsWith(state, (id) => lacks(id).length > 0).length;
-    if (agents === 0) return null;
-    const added = new Set([...usedByAgents(state)].flatMap(lacks));
+    const agents = this.withNewer(state, (id) => lacks(id).length > 0);
+    if (agents.length === 0) return null;
+    const added = new Set(agents.flatMap((agentId) => [...state.agents.get(agentId)!.values()].flatMap(lacks)));
     let terminals = 0;
     for (const [id, opened] of state.terminals) {
       if (lacks(id).some((name) => added.has(name))) terminals += opened;
     }
-    return { agents, terminals, services: [...added].sort() };
+    return { agents: agents.length, terminals, services: [...added].sort() };
   }
 
   /** What `reach` has and a live session of `api` was not asked for. */
@@ -995,7 +1018,7 @@ export class SessionManager {
   private agentsLacking(projectId: string, state: ProjectState): string[] {
     const now = this.reachNow(projectId);
     if (now === null) return [];
-    return this.agentsWith(state, (id) => this.lacks(state.sessions.get(id), now.api, now.reach).length > 0);
+    return this.withNewer(state, (id) => this.lacks(state.sessions.get(id), now.api, now.reach).length > 0);
   }
 
   /** What the assignment reaches with the connection there is now (`reach`); null without one, or before its catalog is read. */
@@ -1009,6 +1032,11 @@ export class SessionManager {
   /** The agents of a project of which a process runs with a session (its ID) that `which` picks. */
   private agentsWith(state: ProjectState, which: (sessionId: string) => boolean): string[] {
     return [...state.agents].filter(([, sessions]) => [...sessions.values()].some(which)).map(([agentId]) => agentId);
+  }
+
+  /** As `agentsWith`, but those that go on with an older process: that one does not have the session of the agent's open. */
+  private withNewer(state: ProjectState, which: (sessionId: string) => boolean): string[] {
+    return this.agentsWith(state, which).filter((agentId) => !state.older.has(agentId));
   }
 
   /**
@@ -1049,11 +1077,12 @@ export class SessionManager {
     }
   }
 
-  /** Agents of a project that run with a revoked or expired session. */
+  /** Agents of a project that run with a revoked or expired session, or with one from before the plugin was loaded. */
   staleAgents(projectId: string): string[] {
     const state = this.projects.get(projectId);
     if (!state) return [];
-    return this.agentsWith(state, (id) => this.isDead(state, id));
+    const dead = this.agentsWith(state, (id) => this.isDead(state, id));
+    return [...new Set([...dead, ...this.withOlder(projectId, state)])];
   }
 
   /** Forgets terminals started with ended sessions; the user reopens them. */
@@ -1105,6 +1134,7 @@ export class SessionManager {
         lastError: null,
         found: null,
         agents: new Map(),
+        older: new Set(),
         terminals: new Map(),
         ended: new Map(),
       };

@@ -404,8 +404,22 @@ someone has looked at it. A background agent never does, as its workspace says n
 process after an hour without work, unless its setting `agents.idleRuntimeCleanup` is off. What cannot be read counts as working. The look comes a second after a session's end
 or a turn's, and at every round of the upkeep.
 Claude's process is ended, and Paseo starts another with the chat's next message (S13). Any other provider's chat Paseo
-reloads: it does not start their process again. Claude's chats are never reloaded, also not by *Reopen Agents*, because a
-reload reads the whole conversation anew ([Limits](../limits.md#paseos-reload)).
+reloads: it does not start their process again. Claude's chats are not reloaded, also not by *Reopen Agents*, because a
+reload reads the whole conversation anew ([Limits](../limits.md#paseos-reload)). The one exception is a process from
+before the plugin was loaded, which nothing else reaches:
+Once the plugin was loaded again, Paseo asks for a chat's variables before its next message, but keeps the process while
+something runs in the background. Its session ended with the plugin's stop. The plugin has no connection to such a process.
+Background work of a chat no process of which has asked for its variables since (S13) tells of it, as a new process has none
+before it asks. So `OLDER_LOOK_MS` (20 s) after Paseo's question, also after one the plugin refused, it reads the chat's
+state and Paseo's list of its background work, and again every 20 s for as long as something is there or a turn runs; so it
+does when a turn of such a chat begins. What Paseo's daemon does for the chat (a heartbeat, a watch on a pull request)
+outlives the process and does not count. While something is there the chat counts as one that needs a restart, if its project
+has services assigned, and in a turn after it too, as that may start something else; it is then not also one that lacks a
+service added since. A turn alone tells nothing: the process may be a new one whose box is still starting. Nothing ends the
+process by itself, as Paseo reopens the chat with the first message after the background work, as Paseo 0.22.4 does (premise
+`reopen-waits-for-background-work`); *Reopen Agents* reloads it.
+Paseo also keeps a process for what is not in that list: a subagent that runs on, or because its provider says that it may
+not end (for Claude a planned wakeup or a job of its session). With nothing else such a chat is not found.
 Without a session to be had the agent stays as it is, and it is tried again after 5 minutes; so is a reload that failed.
 That also holds when a service is assigned or taken away while the session is fetched, as the agent's next start then
 waits for another one.
@@ -427,6 +441,20 @@ for itself ends with its process, as nothing the plugin can read tells of it; Pa
 - In `test/agent-starts.test.ts`, with Paseo's own Claude client: "S11: at rest the chat's process is ended by itself,
   with no reload and no failure in the chat, and the next message starts one that works", "S11: a chat at work keeps its
   process; Reopen Agents ends it at once, and it is no reload either"
+- In `test/rejected-sessions.test.ts`, with a stand-in for the process: "S11: a chat that goes on with its process from
+  before the plugin was loaded again counts as one that needs a restart, until it has another", "S11: a chat no longer
+  counts as one with an older process once nothing runs in its background: its next message opens it anew", "S11: no chat
+  counts as one with an older process that nothing shows to have one, and it is looked at no more", "S11: a chat with an
+  older process counts as one that needs a restart also when Paseo's question found no session (${onFailure})", "S11: a
+  change of the services right after Paseo's question does not hide a chat with an older process, and without services none
+  counts", "S11: Reopen Agents reloads a chat with an older process also before it is known as one", "S11: a chat no process
+  of which has started yet is looked at once, and Reopen Agents leaves it to its first one", "S11: a chat known to have an
+  older process counts no more once someone reloaded it, though it has not started again", "S11: a chat whose older process is
+  at work stays known as one between two things in its background, also to Reopen Agents", "S11: a chat with an older process
+  is not said to keep its access until it is reopened for a service added since", "S11: Reopen Agents interrupts no turn whose
+  process is only starting: a new chat's, or one's that Paseo has just opened anew", "S11: a chat whose older process Paseo
+  kept through a pause between two turns is found once that one starts something in the background", "S11: a look for an older
+  process that was under way while the chat was opened again says nothing of it"
 
 ### S12
 

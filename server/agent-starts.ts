@@ -71,6 +71,8 @@ interface Held {
   ticket: string;
   /** The connections of the agent's processes that run: one, or more where its provider starts others beside it. */
   running: Set<Socket>;
+  /** A process has asked since the agent's last open: so one from before it is gone. */
+  asked: boolean;
 }
 
 export interface AgentStartsOptions {
@@ -116,10 +118,10 @@ export class AgentStarts {
     const { at } = this;
     if (at === null) return null;
     let held = this.agents.get(start.agentId);
-    if (held) held.start = start;
+    if (held) Object.assign(held, { start, asked: false });
     else {
       const ticket = createHmac("sha256", at.key).update(start.agentId).digest("hex");
-      held = { start, ticket, running: new Set() };
+      held = { start, ticket, running: new Set(), asked: false };
       this.agents.set(start.agentId, held);
       this.tickets.set(ticket, held);
     }
@@ -143,6 +145,12 @@ export class AgentStarts {
     if (!held) return "reload";
     if (held.running.size === 0) return "asks";
     return held.start.startsAgain ? "end" : "reload";
+  }
+
+  /** Whether no process of the agent is known, nor any has asked since its last open: one may run that never will. */
+  silent(agentId: string): boolean {
+    const held = this.agents.get(agentId);
+    return held !== undefined && !held.asked && held.running.size === 0;
   }
 
   /** Ends the agent's process in its box and resolves once it and its starter are gone. */
@@ -231,6 +239,7 @@ export class AgentStarts {
       }
       held = this.tickets.get(ticket);
       const of = held;
+      if (of) of.asked = true;
       const since = this.lifetime.time.now();
       this.lifetime.background(async () => {
         const answer = of ? await this.answer(of.start, by) : { refused: UNKNOWN_START };
