@@ -500,8 +500,9 @@ fixed one: pasta too old (B105), `a container of the box's name is already there
 That last one ends the *Create Box* job of a box that never ran (`made` false in its record) only after `PORT_TRIES` ports: each refused
 try's container goes, a log line names both ports, and the next port no box has is tried, as nobody knows that box's address yet
 (B231). A refused try whose container could not be removed is the last one. After any other refusal than the taken name the
-container this run made goes, found by the label `paseo-agentbox.run` with a UUID of that one run and removed by its id,
-so no container another run made ever goes (B168). A job that ends `refused`
+container this run made goes, found by the label `paseo-agentbox.run` with a UUID and removed by its id, so no container
+of another creation ever goes (B168). The UUID is one creation's own; only the tries after one that was cut off go on
+with its UUID (B33). A job that ends `refused`
 for a step of Podman (here and in B29 and B30) has that step's fixed text (`PODMAN_STEP_REFUSED`) as its reason, and
 its log line ends with it, the exit code and Podman's reason: `box action: <action> <name>: refused (<step>, exit <code>: <reason>)` (B150, LG4). *Create Box* and *Delete Box* run
 as B29's steps, *Set Up Again* as B30's. Without an executable `podman` on the `PATH` (looked
@@ -705,15 +706,18 @@ outside both ranges counts as none; a box that ran once keeps its port also whil
 escaped, into the new home's `.gitconfig`; a missing one gets no entry and a log line), exactly
 `unshare chown -R -P -h 1001:1001 -- <paths>` for the home and the project folder each only while it is the daemon
 user's (so a creation that failed before is made up for), then exactly `run --detach --name=paseo-agentbox-<name> --label=paseo-agentbox.box=<name>
---label=paseo-agentbox.run=<UUID> --label=paseo-agentbox.preview-port=<port>` (the UUID this one run's, B27),
+--label=paseo-agentbox.run=<UUID> --label=paseo-agentbox.preview-port=<port>` (the UUID the creation's own, B27; when an
+earlier one was cut off in its `run`, before the port is chosen `ps --all --quiet --no-trunc --filter label=paseo-agentbox.run=<UUID>` and,
+for what it names, `rm --force --ignore <id>`, B33),
 the fixed options, the box's memory (B44), `--publish=127.0.0.1:<port>:<port>`, `PREVIEW_URL` (`<base>:<port>`, B34) and `HOME`, the project folder on itself, the home
 as `/home/node`, Paseo's uploads folder (below) and the certificates of the launches' CA file, when there are any, read-only on their own paths,
 the project folder as working folder and the plugin's image; then one `exec` as the box user that sets the rights of
 the home, `~/.claude`, `~/.claude/projects` and the project's transcripts folder (its path an argument, never part
 of the script; for a project folder whose name Claude would shorten, `~/.claude/projects` alone, and no link), and the
 daemon user's history link, which is made only where nothing else is. Delete runs exactly
-`rm --force --ignore paseo-agentbox-<name> paseo-agentbox-<name>.old` (the second one is put aside by B30); with data also what is left of the snapshots' container and their volume (`volume rm paseo-agentbox-<name>.snapshots`, B46),
-`unshare rm -rf -- <home>` and removes every link in the
+`rm --force --ignore paseo-agentbox-<name> paseo-agentbox-<name>.old` (the second one is put aside by B30; when Podman
+refuses it, B30's look at the box's containers comes after it, B33); with data also what is left of the snapshots' container and their volume (`volume rm paseo-agentbox-<name>.snapshots`, B46),
+`unshare rm -rf -- <home>-removed`, where the home was renamed to first (B33), and removes every link in the
 daemon user's `~/.claude/projects` that points into that home (the project folder's and the worktrees'), the record and
 the folder; never the project folder. Exit 0 of every step is `done`; a step
 that ends otherwise ends the job `refused` and runs no later step, but for the box's `run`: for a reason the plugin
@@ -773,8 +777,8 @@ nor the box homes' folder nor in one, exactly `run --rm --pull=never --network=n
 runs before the box's `run` (at *Set Up Again* before its `stop`), writes the text as `proxy-ca.pem` there (0644, the
 folder 0755, through a rename from a `mktemp` file of its own), and the box mounts that copy read-only on the CA file's path; else no CA, with a log
 line. So no other mount lies in or above Paseo's home. Delete with data
-runs only the same `rm` and removes the home itself, following no link, read-only folders
-in it too, within the job's limit.
+runs only the same `rm` and removes the home itself, renamed to `<box homes>/.removed-<name>` first (B33), following no
+link, read-only folders in it too, within the job's limit.
 
 A box made outside box mode has its home in its state folder still (`<data folder>/boxes/<name>/home`). In box mode
 *Set Up Again* and *Create Box* take a copy of it over, only while the box's record is there and names its project,
@@ -792,8 +796,8 @@ as B30 says; the plugin's stop waits at most half a second for that clean-up, an
 with the next try. After a copy of the neutral box's home that failed no upkeep tick tries again, only a start without a project, *Set Up Again* or a
 new start of the plugin. The old home stays; a log line names the box taken over.
 Then every history link of the daemon user into the old home points to the same place in the new one. *Delete Box* with data
-removes the old home, first renamed to `home-removed` in one step, so one cut off leaves nothing to take over, and the links
-into it too. A *Create Box* that wrote a new record and could not make the
+removes the old home, first of all renamed to `home-removed` in one step, before the box's own home goes, so one cut off
+leaves nothing to take over, and the links into it too. A *Create Box* that wrote a new record and could not make the
 home removes that record, so the next one takes no old home of an unknown project for this project's.
 
 The host's own files (`server/own-files.ts`) come only from the daemon's environment, never from a setting:
@@ -1200,17 +1204,31 @@ The stop of an idle box takes it as *Restart* does (B48).
 In built-in mode a creation (*Create Box*, or a start's, `BoxActions.ensure`) first writes
 `<data folder>/boxes/<box>/creating` with the daemon's pid and start time (as B32's job file); a mark counts as a
 creation under way only while that process runs, read as B32 reads it; any other mark (`missing`, a pid alone, one
-whose process is gone or whose pid another process has now) counts as `missing`, never as a box made, as such a
-creation never got to `podman run`. *Set Up Again* writes the same mark while it swaps the container; one it left is ended
+whose process is gone or whose pid another process has now) counts as `missing`, never as a box made. A creation cut off
+in its `podman run` or right after it (the plugin's stop, the daemon's end, the job's limit) may have left a container all
+the same. So the id of that run (its label, B27) is noted in `<data folder>/boxes/<box>/run` before it, and the note goes
+after the mark. The next creation first removes the container of that run, in which no session ever was, as the mark kept
+every start out; when it can't be removed, the creation ends so and the note stays. Its own `run` goes on with that id: a
+container Podman makes only after that look fails this creation, and the one after it finds it. No other container of the
+box's name is touched. *Set Up Again* writes the same mark while it swaps the container; one it left is ended
 by its note before anything is made (B30). Once the box is made the mark goes, a creation that ends
 otherwise leaves `missing` in it (after a failed image build `missing: image build failed`, B150), unless the box ran by then: once `podman run` of the box ends 0 the mark goes, so a later step that
 fails leaves a box to start, never one to create again; its rights step and history link B30's *Set Up Again*
 makes up for. A creation of a box that is there marks and changes nothing: with a record, no mark and Podman's list (B27's) naming the
 box, it ends `failed` as `a container of the box's name is already there` (for another project as another project's box
 data), for a start of its project done; a list that fails ends it failed too. A container that only has the box's
-name is not the box. *Delete Box* without data marks the box `missing` too (the
-next start creates it again), *Set Up Again* clears that once its box runs, and with data the mark goes with the box's
-folder. A start's creation joins one under way for the same project (or for none, the neutral box), never starts a
+name is not the box. *Delete Box* marks the box `missing` too, as soon as its container is gone (the
+next start creates it again), and *Set Up Again* clears that once its box runs. With data the mark goes with the box's
+folder; when a step after the container fails, the next start gets the box with the data not yet taken away, and it can be
+deleted again. The mark and B30's note (nothing to undo) are written before Podman removes the container and stay when the
+step is cut off without an answer (the job's limit, the plugin's stop, the daemon's end). Podman may go on with it
+alone, so the plugin's next start or the box's next job removes the container itself, as long as the box is marked, and
+the box is missing; with data, what the deletion had not come to stays. When Podman refuses, then or at once, a look says
+whether the container is there, and the box is as it was. A box already marked keeps its mark and its notes as they are.
+With data each home, in box mode the one from outside it first (B166), gets another name in its folder, no box's, in one
+step, and only then is removed: a removal that
+fails, is cut off or outlives the plugin never reaches the home of a box made after it, which is new, with the Git
+identity. What is left there goes with the plugin's next start or the next deletion with data. A start's creation joins one under way for the same project (or for none, the neutral box), never starts a
 second; one under way for another project is refused as `otherProject`, another job on the box as `busy`. A `new` with a project for the name `none` is refused (`invalid`).
 The neutral box `none` is made only for a start without a project, never from the tab's *Create Box*: no project folder
 mounted, the box home its working folder (`--workdir=/home/node`), the home given to the box's user, no rights step
@@ -1230,6 +1248,23 @@ and no history link; its record keeps the project as null. *Set Up Again* makes 
   missing just before another start's creation ended goes into that box and makes none, the shared box too; one of
   another project is refused"
   (`test/built-in-boxes.test.ts`)
+- A creation or a deletion cut off (`test/built-in-boxes.test.ts`): "B33: a creation cut off by the daemon's end in its
+  podman run leaves a container the next start's creation removes, the shared box's too" (also in box mode), "B33: a
+  creation the job's limit or the plugin's stop ends in its podman run leaves a container the next creation removes", "B33:
+  a creation cut off whose container can't be removed yet keeps it for the next one; one that made none removes no other of
+  the box's name", "B33: a container Podman makes only once the next creation looked for it blocks no more than that one",
+  "B33: Set Up Again of a box whose creation was cut off in its podman run makes it one to start, and no
+  later creation removes it", "B33: Delete Box with data whose removal of the home fails leaves the box to the next
+  start, which makes it anew with an empty home, and what is left goes with the plugin's next start or the next
+  deletion" (also in box mode), "B33: a removal of the home that outlives the plugin never reaches the home of the box made
+  after it", "B33: Delete Box cut off in its podman rm leaves the box to the next start, whether Podman removed the
+  container by then or not, with its data as it was", "B33 box mode: Delete Box cut off by the daemon's end in its podman
+  rm leaves a usable box, by the plugin's next start or the next start in the box" (also outside box mode), "B33: Delete
+  Box that Podman refuses leaves the box to start, as it was", "B33: a podman rm that goes on without the plugin takes no
+  box away once a start may use it: the plugin's next start ends the deletion itself, unless Podman refuses", "B33: a
+  deletion's note that could not be removed never costs the box made after it: without the mark nothing is removed", "B33
+  box mode: Delete Box waits for the rest of an earlier one's homes only once its container is gone, and without data not
+  at all"
 
 ### B34
 
