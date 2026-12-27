@@ -23,7 +23,13 @@ import {
   type Reading,
   type Waiting,
 } from "../shared/claude-model";
-import { claudeCheckRpc, claudeReopenRpc, claudeStatusRpc, type ClaudeStatus } from "../shared/claude-rpc";
+import {
+  claudeCheckRpc,
+  claudeReopenRpc,
+  claudeStatusRpc,
+  PROJECT_NAME_KEPT,
+  type ClaudeStatus,
+} from "../shared/claude-rpc";
 import {
   ACCOUNT_ENV,
   ACCOUNT_NAME,
@@ -37,6 +43,7 @@ import {
   type ClaudeSettings,
 } from "../shared/claude-settings";
 import { CONTINUE_PROMPT, NO_GATEWAY, notifications } from "../shared/claude-texts";
+import { paseoTime } from "../shared/paseo-values";
 import { probe as realProbe } from "./claude-probe";
 import { ClaudeStore } from "./claude-store";
 import { usageReport } from "./claude-usage";
@@ -162,8 +169,8 @@ export const GO_ON_CALL_MS = 10_000;
 
 /**
  * How long a check from the page waits at most for the waiting agents its checks let go on, so its
- * answer shows them; the resumes go on after it. They run one after another, each with a check with
- * the agent's model, so all of them may take far longer than a request may.
+ * answer shows them; the resumes go on after it. They run one after another, each with a check of its
+ * account and with the agent's model, so all of them may take far longer than a request may.
  */
 export const CHECK_WAITS_FOR_RESUMES_MS = 5_000;
 
@@ -182,7 +189,10 @@ const TURN_BEFORE_BOUND_MS = 1_000;
 const TURN_AFTER_SHARE_MS = 5_000;
 const TURN_AFTER_BOUND_MS = 3_000;
 
-/** How long an agent's start waits at most for a fresh check of an account whose limit ended. */
+/**
+ * How long an agent's open waits at most for the fresh checks before it, all of them together: of an account whose limit
+ * ended, with its model, and of the others it may get once its own is at its limit.
+ */
 const OPEN_CHECK_WAIT_MS = 5_000;
 
 /**
@@ -193,10 +203,10 @@ const OPEN_CHECK_WAIT_MS = 5_000;
  */
 export const OPEN_ACCOUNT_MS = 12_000;
 
-/** What a step of an open's account decision answers once `OPEN_ACCOUNT_MS` has passed. */
+/** What a step of an open's account decision answers once its time has passed (`OPEN_ACCOUNT_MS`, `OPEN_CHECK_WAIT_MS`). */
 const TIME_UP = Symbol("time up");
 
-/** A step of an open's account decision, once `OPEN_ACCOUNT_MS` has passed: `TIME_UP`. */
+/** A step of an open's account decision, once its time has passed: `TIME_UP`. */
 const OPEN_LATE = { resolve: TIME_UP } as const;
 
 /** Opening an agent again, or telling it to go on, once `GO_ON_CALL_MS` has passed: a failure. */
@@ -247,6 +257,10 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
   const changes = new Map<string, AgentChanges>();
   /** The agents `goOn` tells to go on right now: the turn its message starts is the agent's own, not someone writing. */
   const telling = new Set<string>();
+  /** When the agent of a wait was last told to go on, by that wait: Paseo notes the time of a message it refused too. */
+  const tried = new WeakMap<Waiting, number>();
+  /** The waits of which the log says already that Paseo did not say how their agent is. */
+  const saidUnread = new WeakSet<Waiting>();
   /**
    * The agents `goOn` opens again right now, each reopening with the closes Paseo sent meanwhile, held apart
    * until it ends (`reopen`).
@@ -331,7 +345,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
   /**
    * Takes the agent off the waiting list: only the wait `decision` saw, so a wait written since (its
    * own new turn stopped at a limit again) stays. Needs no decision that still holds otherwise: what
-   * ends a wait here (told to go on, or failed to) holds whatever changed. Whether it did.
+   * ends a wait here (told to go on, failed to, or ended while the plugin was off) holds whatever changed. Whether it
+   * did.
    */
   function leave(decision: Decided): Promise<boolean> {
     return store.replaceWaiting(decision.agentId, decision.waiting, null);
@@ -488,7 +503,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
     const url = probeUrl(settings.gatewayUrl, account);
     if (!url || !known(account) || lifetime.begun) return Promise.resolve(null);
     const latest = historyOf(account, model).at(-1);
-    if (latest && now() - latest.at < maxAgeMs) return Promise.resolve(latest);
+    // One dated after now is from before this host's clock was set back, and says nothing of its age.
+    if (latest && latest.at <= now() && now() - latest.at < maxAgeMs) return Promise.resolve(latest);
     const key = model ? `${url} ${model}` : url;
     const began = now();
     // Every check there is by then was made at the address set now (`keepGateway`).
@@ -558,6 +574,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
 
   lifetime.every(CHECK_EVERY_MS, () => {
     if ((settings.probe || waitsUnseen()) && settings.gatewayUrl) void runRound();
+    // Also without a check: one waits out the 30 minutes since its move, or could not be looked at.
+    if (Object.keys(store.waiting()).length > 0) resumeWaiting();
   });
   /** Once, after the first settings applied: plans the checks after a reset still to come, and checks every account. */
   function beginChecks(): void {
@@ -622,6 +640,26 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
   }
 
   /**
+   * What ended the wait `waiting` of an agent without a hook telling this plugin, as it was off then: Paseo's snapshot of
+   * the agent says it was archived, or that someone wrote to it since; or Paseo has no such agent. Null when nothing did,
+   * `unread` when Paseo does not say in time. A message of the plugin's own that Paseo refused (`tried`) is nobody's
+   * writing, though Paseo notes its time too.
+   */
+  async function endedUnseen(paseo: PaseoCalls, agentId: string, waiting: Waiting): Promise<LogText | "unread" | null> {
+    try {
+      const late = { reject: () => new Error("not answered in time") };
+      const read = await lifetime.within(MODEL_LOOKUP_MS, paseo.agents.ref(agentId).refresh(), late);
+      if (!read) return logLine`Paseo no longer has it`;
+      if (read.agent.archivedAt) return logLine`it was archived`;
+      const written = paseoTime(read.agent.lastUserMessageAt);
+      const since = Math.max(waiting.since, tried.get(waiting) ?? 0);
+      return written !== null && written > since ? logLine`someone wrote to it` : null;
+    } catch {
+      return "unread";
+    }
+  }
+
+  /**
    * `work`, awaited as one step of a decision about an agent: every await of `onTurnFailed`,
    * `resumeWaiting`, `accountForOpen` and `goOn` goes through here (the lint rule invariant/c12-decision
    * sees to it), so a test can change the settings, write to the agent or begin the stop after each
@@ -680,6 +718,7 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         );
       } finally {
         telling.delete(agentId);
+        if (decision.waiting) tried.set(decision.waiting, now());
       }
       if (decision.waiting) await step("go on: off the waiting list", leave(decision));
       return { kind: "done" };
@@ -725,22 +764,45 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
             return pick && { ...pick, decision, waiting };
           };
           let pick = judge();
-          if (pick && model && !modelRoom(pick.account, model)) {
-            // Only a check with its model shows whether the account has room for it, as at an open.
-            const name = pick.account;
-            await step(
-              "resume: check with the model",
-              check(name, CHECK_EVERY_MS - MINUTE, model).catch((error: unknown) =>
-                log(
-                  logLine`could not check Claude account ${outside(name)} with ${outside(model)} before agent ${outside(agentId)} goes on: ${failure(error)}`,
+          if (!pick) continue;
+          // Only a recent check shows that the account has room still, and only one with its model that it has room for it,
+          // as at an open.
+          const name = pick.account;
+          await step(
+            "resume: check the account",
+            Promise.all(
+              (model ? [null, model] : [null]).map((of) =>
+                check(name, CHECK_EVERY_MS - MINUTE, of).catch((error: unknown) =>
+                  log(
+                    of
+                      ? logLine`could not check Claude account ${outside(name)} with ${outside(of)} before agent ${outside(agentId)} goes on: ${failure(error)}`
+                      : logLine`could not check Claude account ${outside(name)} before agent ${outside(agentId)} goes on: ${failure(error)}`,
+                  ),
                 ),
               ),
-            );
-            if (lifetime.begun) continue;
-            pick = judge();
-            if (pick && !modelRoom(pick.account, model)) pick = null;
+            ),
+          );
+          if (lifetime.begun) continue;
+          pick = judge();
+          // Another account now: the check that found this one full has the agents that wait looked at once more.
+          if (!pick || pick.account !== name || (model && !modelRoom(name, model))) continue;
+          const before = pick;
+          const ended = await step("resume: look at the agent", endedUnseen(paseo, agentId, before.waiting));
+          if (lifetime.begun) continue;
+          if (ended === "unread") {
+            if (!saidUnread.has(before.waiting))
+              log(logLine`agent ${outside(agentId)} keeps waiting for a Claude account: Paseo did not say how it is`);
+            saidUnread.add(before.waiting);
+            continue;
           }
-          if (!pick) continue;
+          if (ended !== null) {
+            if (await step("resume: no longer waiting", leave(before.decision)))
+              log(logLine`agent ${outside(agentId)} no longer waits for a Claude account: ${ended}`);
+            continue;
+          }
+          // Decided again on what holds after the look.
+          pick = judge();
+          if (!pick || pick.account !== name || (model && !modelRoom(name, model))) continue;
           const { account, newOverride, decision, waiting } = pick;
           // Its move is kept, with its model, so its open after the reload gets the account named here.
           if (newOverride && !(await step("resume: move", move(decision, newOverride)))) continue;
@@ -866,7 +928,7 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
           agents.delete(request.agentId);
           return null;
         }
-        facts = found;
+        facts = { ...found, projectName: found.projectName?.slice(0, PROJECT_NAME_KEPT) ?? null };
       }
       const learned = await step(
         "open: model",
@@ -889,30 +951,57 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         for (const name of new Set([...near, ...far]))
           fresh.push([name, roundAge(name, m, CHECK_EVERY_MS - MINUTE), m]);
       }
-      if (fresh.length > 0) {
-        await step(
-          "open: checks",
-          lifetime.wait(
-            () =>
-              lifetime.within(
-                OPEN_CHECK_WAIT_MS,
-                Promise.all(
-                  fresh.map(([name, maxAge, m]) =>
-                    check(name, maxAge, m).catch((error: unknown) =>
-                      log(
-                        m
-                          ? logLine`could not check Claude account ${outside(name)} with ${outside(m)} before agent ${outside(request.agentId)} opens: ${failure(error)}`
-                          : logLine`could not check Claude account ${outside(name)} before agent ${outside(request.agentId)} opens: ${failure(error)}`,
-                      ),
-                    ),
+      // The checks of both steps together take no longer than `OPEN_CHECK_WAIT_MS`.
+      const checksBy = lifetime.deadline(Math.min(OPEN_CHECK_WAIT_MS, bound.left()));
+      const checked = (which: typeof fresh) =>
+        lifetime.wait(
+          () =>
+            Promise.all(
+              which.map(([name, maxAge, m]) =>
+                check(name, maxAge, m).catch((error: unknown) =>
+                  log(
+                    m
+                      ? logLine`could not check Claude account ${outside(name)} with ${outside(m)} before agent ${outside(request.agentId)} opens: ${failure(error)}`
+                      : logLine`could not check Claude account ${outside(name)} before agent ${outside(request.agentId)} opens: ${failure(error)}`,
                   ),
                 ),
-                { resolve: [] },
               ),
-            bound,
-            OPEN_LATE,
-          ),
+            ),
+          checksBy,
+          OPEN_LATE,
         );
+      /** What the open gets by the checks there are at `at`, with the settings `s`. */
+      const opensWith = (s: ClaudeSettings, at: number) =>
+        accountAtOpen({
+          chosen: chosenAccount(s, facts?.projectId ?? null),
+          override: store.override(request.agentId),
+          autoSwitch: s.autoSwitch,
+          accounts: s.accounts,
+          histories: store.histories(),
+          model,
+          modelChecks: store.modelChecks(),
+          now: at,
+        });
+      // At its account's limit it may get each of the others: one whose last check is old, as with the timed checks off,
+      // counts as not checked and would be passed over, or be taken though it is full by now.
+      const others = (): typeof fresh => {
+        const { account: own, newOverride: move } = opensWith(settings, now());
+        const view = model ? { model, checks: store.modelChecks() } : null;
+        const full = move?.from ?? own;
+        if (full === null || stateFor(store.histories(), full, now(), view).kind !== "limited") return [];
+        return far
+          .filter((name) => name !== full && !fresh.some(([asked, , m]) => asked === name && m === null))
+          .map((name) => [name, roundAge(name, null, CHECK_EVERY_MS - MINUTE), null]);
+      };
+      // A limit known by now has them asked side by side with the rest, so none waits for a slow one.
+      fresh.push(...others());
+      try {
+        if (fresh.length > 0) await step("open: checks", checked(fresh));
+        // A limit just found.
+        const more = others();
+        if (more.length > 0) await step("open: check the others", checked(more));
+      } finally {
+        checksBy.release();
       }
       // Decided from here on, without an await, on one read of the settings: they may have changed
       // during the lookups and checks.
@@ -922,18 +1011,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         agents.delete(request.agentId);
         return null;
       }
-      const chosen = chosenAccount(decidedOn, facts?.projectId ?? null);
       const at = now();
-      const { account, newOverride, endOverride } = accountAtOpen({
-        chosen,
-        override: store.override(request.agentId),
-        autoSwitch: decidedOn.autoSwitch,
-        accounts: decidedOn.accounts,
-        histories: store.histories(),
-        model,
-        modelChecks: store.modelChecks(),
-        now: at,
-      });
+      const { account, newOverride, endOverride } = opensWith(decidedOn, at);
       if (endOverride && !newOverride) {
         void store.setOverride(request.agentId, null);
         log(
@@ -949,23 +1028,24 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         projectId: facts?.projectId ?? null,
         projectName: facts?.projectName ?? null,
       });
-      if (newOverride && chosen) {
+      if (newOverride) {
+        const { from } = newOverride;
         void move(decision, newOverride);
         void store.addSwitch({
           at,
           agentId: request.agentId,
           projectName: facts?.projectName ?? null,
-          from: chosen,
+          from,
           to: account,
           reason: "open",
           continued: null,
         });
         log(
-          logLine`agent ${outside(request.agentId)} opens with Claude account ${outside(account)}: ${outside(chosen)} is at its limit`,
+          logLine`agent ${outside(request.agentId)} opens with Claude account ${outside(account)}: ${outside(from)} is at its limit`,
         );
         notify(
           `open:${request.agentId}:${newOverride.until}`,
-          notifications.switched(label(chosen), label(account), newOverride.until, at),
+          notifications.switched(label(from), label(account), newOverride.until, at),
           request.agentId,
         );
       }
@@ -989,9 +1069,9 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
    * switching on, the agent gets the account that lasts longest, is opened again with it and told
    * to go on; at most once per cooldown. With every account full it waits for one with room.
    * Otherwise a notification says when an account is free. Reads nothing of the turn but whether
-   * it failed. For an agent whose model has limits of its own, the accounts it may move to are
-   * checked with that model first, as at an open: Paseo may name the model only now; and one without
-   * any check gets its first. A switch's
+   * it failed. The accounts it may move to are checked first, unless their last check is recent, and
+   * for an agent whose model has limits of its own also with that model, as at an open: Paseo may name
+   * the model only now. A switch's
    * reopening, and what is recorded and told of it, runs as background work the stop counts, so the
    * hook answers once the move is decided.
    */
@@ -1013,14 +1093,11 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       await step("turn: check", Promise.all([check(from, age), model ? check(from, age, model) : null]));
       const view = model ? { model, checks: store.modelChecks() } : null;
       if (!settings.autoSwitch || stateFor(store.histories(), from, now(), view).kind !== "limited") continue;
-      // Only a check with its model shows whether another account has room for it, and only a check at all whether one has
-      // room that has none yet, as after a change of the address.
+      // Only a recent check shows whether another account has room, which one may lack after a change of the address or
+      // with the timed checks off, and only one with its model whether it has room for it.
       const others = settings.accounts
         .filter((a) => a.autoSelect && a.name !== from)
-        .flatMap(({ name }) => [
-          ...(store.history(name).length === 0 ? [{ name, of: null }] : []),
-          ...(model ? [{ name, of: model }] : []),
-        ]);
+        .flatMap(({ name }) => (model ? [null, model] : [null]).map((of) => ({ name, of })));
       await step(
         "turn: check the others",
         Promise.all(
@@ -1062,9 +1139,12 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         const state = stateFor(store.histories(), from, at, view);
         if (state.kind !== "limited") return;
         const other = recommend(decidedOn.accounts, store.histories(), at, [from], view);
+        // One for all agents on the account with the same model, which decides what other account has room, but one of its
+        // own for a moved one: it has another way on.
+        const moved = override?.account === from && moveHolds(override);
         notify(
-          `hint:${from}:${state.until}`,
-          notifications.hint(label(from), state.until, other.kind === "pick" ? label(other.name) : null, at),
+          `hint:${moved ? agentId : from}:${model ?? ""}:${state.until}`,
+          notifications.hint(label(from), state.until, other.kind === "pick" ? label(other.name) : null, at, moved),
           agentId,
         );
         if (decision.kind === "cooldown")
