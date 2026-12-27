@@ -125,6 +125,24 @@ STAT
     refuse "Box mode setup: $1; nothing was changed."
   }
 
+  # The server node loads for the CLI of the paseo $1, into `server`; empty without one.
+  server_of() {
+    server=$(cd "$(dirname "$(dirname "$(readlink -f -- "$1")")")/dist/chunks" 2>/dev/null &&
+      "$node" --input-type=module -e 'import { fileURLToPath } from "node:url"; console.log(fileURLToPath(import.meta.resolve("@getpaseo/server")))' 2>/dev/null) ||
+      server=
+    case "$server" in
+      /*/dist/server/server/exports.js) server=${server%/dist/server/server/exports.js} ;;
+      *) server= ;;
+    esac
+  }
+
+  # Whether the port allocator of the server $1 is one box mode's patch makes; of the version in the folder $2, else of
+  # this one.
+  allocator_allowed() {
+    sum=$(sha256sum <"$1/dist/server/server/workspace-service-port-allocator.js" | cut -d' ' -f1)
+    grep -qx -- "$sum" "${2:-$here}/allocator-sha256.txt"
+  }
+
   # shellcheck disable=SC1091
   . "$here/setup-update.sh"
 
@@ -158,6 +176,8 @@ STAT
   beside=$state/beside
   back=$state/back
   boxes_went=$state/boxes-went
+  # Where the old unit's file led to, when that was a link: its `disable` takes the link away.
+  old_link=$state/old-unit-link
   # What $state is called once `off` is through, until it is removed.
   state_went=$lib/state.went
   # The copies of PASEO_HOME a run after an `off` cut off leaves to you.
@@ -166,6 +186,21 @@ STAT
   # Says $1 on the way back, which a line the terminal does not take any more must not end (`set -e` holds there).
   tell() {
     printf '%s\n' "$1" || :
+  }
+
+  # Everything on the way into box mode and back goes through your systemd, which not every shell of yours reaches.
+  systemd_answers() {
+    systemctl --user show-environment >/dev/null 2>&1 ||
+      no "this shell does not reach your user's systemd (systemctl --user), as one opened with sudo or su does not; log in as $(id -un) and run $how again there"
+  }
+
+  # Whether the old unit is there to start again, or the file the link its `disable` took away led to.
+  old_unit_there() {
+    ! systemctl --user cat "$old_unit" >/dev/null 2>&1 || return 0
+    [ -f "$old_link" ] || return 1
+    target=$(cat -- "$old_link")
+    case "$target" in /*) ;; *) target=$units/$target ;; esac
+    [ -f "$target" ]
   }
 
   # PASEO_HOME as box mode left it, moved aside whole into $aside: notes each of its folders as handed (setup refuses
@@ -263,6 +298,17 @@ STAT
     printf '%s\n' "$probe" >"$state/probe"
     ln -- "$state/setup.env" "$probe" 2>/dev/null || return 1
     rm -f -- "$probe"
+  }
+
+  # Whether the folders $1 and $2 are one mount, as `one_mount` tells it, before there is a $state.
+  linked_folders() {
+    from=$(mktemp -- "$1/box-mode-probe-XXXXXX" 2>/dev/null) || return 1
+    # Another name, as $1 and $2 may be the same folder.
+    probe=$2/${from##*/}-link
+    linked=0
+    ln -- "$from" "$probe" 2>/dev/null || linked=1
+    rm -f -- "$from" "$probe"
+    return "$linked"
   }
 
   # Which folder $1 is, by its number and its birth: both stay when it is renamed.
@@ -392,6 +438,15 @@ STAT
       fi
       restore=0
     fi
+    # What is left of a copy `on` ran out of room for takes the room every step below may need. One that does not go
+    # away is no reason to stop here.
+    [ ! -d "$state/home.new" ] || podman unshare rm -rf -- "$state/home.new" || :
+    # From here on `off` alone ends it, which `on`, `update` and the setup checklist read here.
+    touch -- "$state/halfway" || :
+    sync -f "$state"
+    # The network guard is root's to end, by its script here.
+    guard_on=0
+    ! systemctl is-active --quiet paseo-box-net-guard.service 2>/dev/null || guard_on=1
     systemctl --user disable --now $NEW_UNITS >/dev/null 2>&1 || true
     for unit in $NEW_UNITS; do rm -f -- "$units/$unit"; done
     systemctl --user daemon-reload || true
@@ -439,7 +494,9 @@ ASIDE
     [ ! -d "$bin" ] || rmdir -- "$bin" 2>/dev/null || true
     remove_wrapper_link "$HOME/.local/bin"
     # The old unit as it was: enabled again only if it was, started in any case.
-    [ "${old_enabled:-0}" != 1 ] || systemctl --user enable "$old_unit"
+    [ ! -f "$old_link" ] || [ -e "$units/$old_unit" ] || ln -s -- "$(cat -- "$old_link")" "$units/$old_unit"
+    [ "${old_enabled:-0}" != 1 ] || systemctl --user enable "$old_unit" ||
+      tell "systemctl could not enable $old_unit again, so it does not start by itself after a reboot; enable it by hand."
     systemctl --user start "$old_unit"
     while IFS= read -r aside; do
       [ -n "$aside" ] || continue
@@ -457,7 +514,13 @@ ASIDE
     rm -rf -- "$state_went"
     mv -T -- "$state" "$state_went"
     # The copies last, also when they are the ones running: sh keeps reading this script from the file it opened.
-    rm -rf -- "$state_went" "$lib/server" "$lib/shared" "$lib/box-mode" "$lib/new" "$copies"
+    rm -rf -- "$state_went" "$lib/server" "$lib/shared" "$lib/new" "$copies"
+    if [ "$guard_on" = 0 ]; then
+      rm -rf -- "$lib/box-mode"
+    else
+      find "$lib/box-mode" -mindepth 1 -maxdepth 1 ! -name net-guard.sh -exec rm -rf -- {} +
+      tell "Box mode's network guard is still on: end it with sudo $lib/box-mode/net-guard.sh off, then remove $lib/box-mode."
+    fi
   }
 
   if [ "$how" = off ]; then
@@ -466,15 +529,19 @@ ASIDE
       printf '%s\n' "Box mode is not set up by this setup ($state); nothing was changed."
       exit 0
     fi
+    systemd_answers
     after_cut_off
     # shellcheck disable=SC1091
     . "$state/setup.env"
     can_go_back
+    old_unit_there ||
+      no "the user unit $old_unit, which ran the daemon before, is not there any more; put its file back, then run off again"
     do_off
     printf '%s\n' "Box mode is off; the daemon runs as $old_unit again."
     exit 0
   fi
   if [ "$how" = update ]; then
+    [ ! -d "$state" ] || systemd_answers
     after_cut_off "$@"
     update_from "$@"
   fi
@@ -548,6 +615,11 @@ $2
     [ ! -e "$lib/box-mode/setup.sh" ] || no "an earlier setup stopped halfway; run $lib/box-mode/setup.sh off first"
   elif [ "$how" = on ] && [ -f "$state/setup.env" ]; then
     printf '%s\n' "Box mode is set up already ($state); nothing was changed."
+    # shellcheck disable=SC1091
+    . "$state/setup.env"
+    server_of "$paseo"
+    [ -z "$server" ] || allocator_allowed "$server" "$lib/box-mode" ||
+      printf '%s\n' "Paseo was installed anew since and is not patched for box mode; run $lib/box-mode/setup.sh update."
     exit 0
   fi
 
@@ -590,6 +662,7 @@ $2
       *[!A-Za-z0-9._/@+-]*) no "the path $path holds a character other than letters, digits and . _ / @ + -" ;;
     esac
   done
+  [ "$how" != on ] || systemd_answers
   [ "$how" != on ] || systemctl --user cat "$old_unit" >/dev/null 2>&1 || no "the user unit $old_unit, which runs the daemon now, is not there"
 
   # Paseo: a global npm install of the host user's (<prefix>/lib/node_modules/@getpaseo/cli), which only the host user
@@ -600,13 +673,8 @@ $2
     */lib/node_modules/@getpaseo/cli) prefix=${cli%/lib/node_modules/@getpaseo/cli} ;;
     *) no "the paseo at $paseo is not a global npm install (<prefix>/lib/node_modules/@getpaseo/cli)" ;;
   esac
-  exports=$(cd "$cli/dist/chunks" 2>/dev/null &&
-    "$node" --input-type=module -e 'import { fileURLToPath } from "node:url"; console.log(fileURLToPath(import.meta.resolve("@getpaseo/server")))' 2>/dev/null) ||
-    exports=
-  case "$exports" in
-    /*/dist/server/server/exports.js) server=${exports%/dist/server/server/exports.js} ;;
-    *) no "found no @getpaseo/server for $paseo" ;;
-  esac
+  server_of "$paseo"
+  [ -n "$server" ] || no "found no @getpaseo/server for $paseo"
   for path in "$prefix" "$server"; do
     case "$path" in
       *[!A-Za-z0-9._/@+-]*) no "the path $path holds a character other than letters, digits and . _ / @ + -" ;;
@@ -845,9 +913,28 @@ $2
     [ -n "$size" ] || no "cannot measure PASEO_HOME $home to copy it"
     path=$lib
     while [ ! -e "$path" ]; do path=$(dirname -- "$path"); done
-    free=$(df -P -B1 -- "$path" | awk 'NR == 2 { print $4 }')
-    [ "$size" -lt "$free" ] ||
-      no "there is no room for a copy of PASEO_HOME $home ($size bytes) in $lib ($free bytes free)"
+    above=$(dirname -- "$home")
+    # Both asked for at once, as the daemon goes on writing: where as much is free, it is the same disk.
+    free=$(df -P -B1 -- "$path" "$above" | awk 'NR > 1 { print $4 }')
+    beside_free=${free##*[!0-9]}
+    free=${free%%[!0-9]*}
+    # What `on` writes after the copy, and the way back, need some room too.
+    spare=$((32 * 1024 * 1024))
+    [ $((size + spare)) -lt "$free" ] ||
+      no "there is no room for a copy of PASEO_HOME $home ($size bytes, and 32 MiB to spare) in $lib ($free bytes free)"
+    # `off` puts that copy back by a rename only within one mount. Else it copies it beside PASEO_HOME first, and refuses
+    # without the room: said now, while there is no box mode to go back from.
+    if ! linked_folders "$path" "$above"; then
+      # Some file systems have no id and say 0.
+      disk=$(stat -f -c %i -- "$path")
+      if [ "$beside_free" = "$free" ] || { [ "$disk" != 0 ] && [ "$disk" = "$(stat -f -c %i -- "$above")" ]; }; then
+        [ $((size * 2 + spare)) -lt "$free" ] ||
+          no "there is no room for two copies of PASEO_HOME $home ($size bytes each, and 32 MiB to spare; $free bytes free), one in $lib and the one off puts back beside it"
+      else
+        [ $((size + spare)) -lt "$beside_free" ] ||
+          no "there is no room beside PASEO_HOME $home for a copy of it ($size bytes, and 32 MiB to spare; $beside_free bytes free), which off needs to put it back, as it lies on another file system than $lib"
+      fi
+    fi
     # Nor a data root in PASEO_HOME: `off` hands PASEO_HOME back to you, all of it, and would take that root from the boxes.
     home_id=$(stat -c %d:%i -- "$home")
     for root in $roots; do
@@ -918,12 +1005,6 @@ $2
       cp -- "$plugin/$file" "$1/$(dirname -- "$file")/" || return 1
     done
     chmod -R go-w,a+rX -- "$1"
-  }
-
-  # Whether the port allocator of the server $1 is one box mode's patch makes.
-  allocator_allowed() {
-    sum=$(sha256sum <"$1/dist/server/server/workspace-service-port-allocator.js" | cut -d' ' -f1)
-    grep -qx -- "$sum" "$here/allocator-sha256.txt"
   }
 
   # Patches the server $1; the files as they were and the sums of the patched ones go into the folder $2.
@@ -1001,7 +1082,11 @@ $2
     update_to
     guard_changed=0
     cmp -s -- "$work/old/box-mode/net-guard.sh" "$lib/box-mode/net-guard.sh" || guard_changed=1
-    say "Box mode is updated from $have to $to: the daemon runs, and your chats, settings and boxes are as they were. Where the Boxes tab offers Set Up Again, there is a new image for a box."
+    if [ "$have" = "$to" ]; then
+      say "Paseo is patched for box mode again: the daemon runs, and your chats, settings and boxes are as they were."
+    else
+      say "Box mode is updated from $have to $to: the daemon runs, and your chats, settings and boxes are as they were. Where the Boxes tab offers Set Up Again, there is a new image for a box."
+    fi
     [ "$guard_changed" = 0 ] || net_guard_hint "The network guard changed in this version"
     exit 0
   fi
@@ -1074,8 +1159,13 @@ $2
 
   step="stop $old_unit"
   systemctl --user stop "$old_unit"
-  # shellcheck disable=SC1091
-  [ "$old_enabled" != 1 ] || systemctl --user disable "$old_unit"
+  if [ "$old_enabled" = 1 ]; then
+    if [ -L "$units/$old_unit" ]; then
+      readlink -- "$units/$old_unit" >"$old_link"
+      sync -f "$state"
+    fi
+    systemctl --user disable "$old_unit"
+  fi
 
   step="stop the running boxes"
   stop_boxes

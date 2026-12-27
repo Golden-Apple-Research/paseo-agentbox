@@ -2,8 +2,9 @@
 # version while box mode stays on (docs/setup.md, "Box mode: update"; invariant BM40). Functions only, read by setup.sh
 # at its start, whose variables and functions they use.
 #
-# Two halves. The old one (update_from, of the version in LIB) picks the version, fetches it from npm into LIB/update
-# and hands over with exec to `setup.sh apply-update` of the new one, which alone knows its files (update_to).
+# Two halves. The old one (update_from, of the version in LIB) picks the version (the same one when only Paseo lost its
+# patch), fetches it from npm into LIB/update and hands over with exec to `setup.sh apply-update` of the new one, which
+# alone knows its files (update_to).
 # The interface between the two versions, which a later one must go on understanding:
 #   - the call: `setup.sh apply-update`, without arguments, from LIB/update/fresh/package/box-mode
 #   - LIB/state: setup.env, args (on's arguments, one word a line), version, units.sha256, patch-backup, patched.sha256
@@ -77,6 +78,7 @@ update_from() {
     want=$2
   fi
   [ -f "$state/setup.env" ] || no "box mode is not set up by this setup ($state), so there is nothing to update"
+  [ ! -e "$state/halfway" ] || no "an earlier setup stopped halfway; run $lib/box-mode/setup.sh off first"
   for file in args version units.sha256; do
     [ -f "$state/$file" ] ||
       no "box mode was set up by a version that did not note what update needs ($state/$file); this once $OLD_WAY"
@@ -91,19 +93,33 @@ update_from() {
   npm=$(dirname -- "$node")/npm
   [ -x "$npm" ] || no "there is no npm beside $node"
   [ -z "$want" ] || versions compare "$want" "$have" >/dev/null || no "the version after --version is not one like 1.2.3 or 1.2.3-rc.1"
-  systemctl --user is-active --quiet "$DAEMON_UNIT" || no "$DAEMON_UNIT does not run, and update asks the daemon for its plugin; start it first"
+  # Paseo installed anew by hand (npm install -g) while box mode is on has lost box mode's patch, and the daemon does not
+  # start with it. Patched is what update_to puts in its place, also where nothing else is new.
+  server_of "$paseo"
+  [ -n "$server" ] || no "found no @getpaseo/server for $paseo"
+  unpatched=0
+  allocator_allowed "$server" || unpatched=1
+  runs=1
+  systemctl --user is-active --quiet "$DAEMON_UNIT" || runs=0
+  if [ "$runs" = 0 ]; then
+    [ "$unpatched" = 1 ] || no "$DAEMON_UNIT does not run, and update asks the daemon for its plugin; start it first"
+    [ -z "$want" ] || [ "$(versions compare "$want" "$have")" != older ] || no_older "$want"
+  fi
 
   trap clear_update EXIT
   clear_update
   mkdir -p -- "$work/fresh" && chmod 700 -- "$work" || no "cannot make the folder $work"
 
+  # There is no daemon to ask which plugin it has; Paseo is patched first, with the version named or the one there is.
+  [ "$runs" = 1 ] || fetch_version "${want:-$have}"
+
   # The version: from npm, or for a plugin from Paseo's plugin directory the one the directory offers, as Paseo takes
   # no other there. The daemon's word for that must be an exact version, no older one, and only names what npm gives.
-  plugin_now || no "$why"
+  plugin_now || cannot "$why"
   case $plugin_kind in
     npm)
       to=$(cd -- "$work" && "$npm" view "paseo-agentbox@${want:-latest}" version --json 2>"$work/errors" 9<&- | versions exact) ||
-        no "npm names no version ${want:-latest} of paseo-agentbox ($(versions line <"$work/errors"))"
+        cannot "npm names no version ${want:-latest} of paseo-agentbox ($(versions line <"$work/errors"))"
       set -- --version "$to"
       from=npm
       ;;
@@ -114,19 +130,20 @@ update_from() {
       set --
       from="Paseo's plugin directory"
       ;;
-    *) no "the plugin was not installed from npm or Paseo's plugin directory (a Git source or a folder), so Paseo cannot bring it to a version of npm's; $OLD_WAY" ;;
+    *) cannot "the plugin was not installed from npm or Paseo's plugin directory (a Git source or a folder), so Paseo cannot bring it to a version of npm's; $OLD_WAY" ;;
   esac
   # Paseo's own preview of the step that comes last.
   paseo_cli 120 plugin update agentbox --check --json "$@" || :
   offer=$(versions offer <"$work/answer") || offer="error -"
   [ "${offer%% *}" != error ] && [ "${to:=${offer#* }}" = "${offer#* }" ] ||
-    no "Paseo cannot update the plugin ${to:+to $to }($(cat -- "$work/errors" "$work/answer" | versions error))"
+    cannot "Paseo cannot update the plugin ${to:+to $to }($(cat -- "$work/errors" "$work/answer" | versions error))"
   [ -n "$want" ] || [ "$plugin_version" = - ] || [ "$(versions compare "$plugin_version" "$to")" != newer ] ||
-    no "the plugin has version $plugin_version, newer than the $to $from offers"
+    cannot "the plugin has version $plugin_version, newer than the $to $from offers"
 
   case $(versions compare "$to" "$have") in
-    older) no "version $to is older than the $have of the host's files, and update never goes back" ;;
+    older) no_older "$to" ;;
     same)
+      [ "$unpatched" = 0 ] || fetch_version "$to"
       if [ "$plugin_version" = "$to" ]; then
         say "Box mode is up to date: the host's files and the plugin have version $have; nothing was changed."
         exit 0
@@ -139,8 +156,31 @@ update_from() {
     newer) ;;
     *) no "cannot compare version $to with $have" ;;
   esac
+  fetch_version "$to"
+}
 
-  say "Updating box mode from $have to $to. Checking first; the daemon runs on."
+# Refuses the older version $1.
+no_older() {
+  cannot "version $1 is older than the $have of the host's files, and update never goes back"
+}
+
+# Ends update_from without a newer version, as $1 says: a Paseo without box mode's patch gets that of the version there
+# is all the same, whatever the plugin is, unless a version was asked for.
+cannot() {
+  [ "$unpatched" = 0 ] || [ -n "$want" ] || fetch_version "$have"
+  no "$1"
+}
+
+# Fetches version $1 from npm and hands over to its setup.sh.
+fetch_version() {
+  to=$1
+  if [ "$to" = "$have" ]; then
+    say "Paseo was installed anew and is not patched for box mode. Patching it again; checking first."
+  elif [ "$runs" = 1 ]; then
+    say "Updating box mode from $have to $to. Checking first; the daemon runs on."
+  else
+    say "Updating box mode from $have to $to. Checking first; $DAEMON_UNIT does not run."
+  fi
   # Not npm install: node reads no TypeScript below a node_modules folder. npm checks the download's integrity.
   (cd -- "$work" && "$npm" pack --ignore-scripts --pack-destination "$work/fresh" "paseo-agentbox@$to") \
     >/dev/null 2>"$work/errors" 9<&- ||
@@ -177,7 +217,13 @@ stage_paseo() {
       no "cannot read the version of Paseo"
     # Its refusal is a whole sentence already.
     "$node" "$here/paseo-updater.mjs" --stage "$stage" --version "$installed" --backup "$work/patch/patch-backup" \
-      --npm "$(dirname -- "$node")/npm" 9<&- || exit 78
+      --npm "$(dirname -- "$node")/npm" 2>"$work/errors" 9<&- || {
+      cat -- "$work/errors" >&2
+      [ "$version" != "$have" ] || ! grep -q "patch does not fit" "$work/errors" ||
+        printf '%s\n' "Box mode setup: a newer version of paseo-agentbox may fit this Paseo: run $lib/box-mode/setup.sh update --version <x.y.z> with that version. A plugin from a Git source or a folder takes none that way: $OLD_WAY." >&2
+      exit 78
+    }
+    cat -- "$work/errors" >&2
     paseo_live=$cli paseo_staged=$stage/lib/node_modules/@getpaseo/cli
     staged_server=$paseo_staged/node_modules/@getpaseo/server
     note_patched "$staged_server" "$work/patch" || no "cannot note the files the patch changed"
@@ -291,12 +337,15 @@ update_to() {
   say "Starting the daemon."
   step="start the daemon"
   start_box_mode
-  say "Updating the plugin."
-  step="update the plugin"
-  update_plugin || {
-    printf '%s\n' "Box mode setup: $why." >&2
-    false
-  }
+  # Where only Paseo lost its patch the plugin stays as it is.
+  if [ "$have" != "$to" ]; then
+    say "Updating the plugin."
+    step="update the plugin"
+    update_plugin || {
+      printf '%s\n' "Box mode setup: $why." >&2
+      false
+    }
+  fi
   flush
   rm -f -- "$journal"
 }
