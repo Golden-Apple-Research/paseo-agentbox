@@ -487,6 +487,11 @@ const LACKING: [label: string, values: Settings, patch: Partial<MessagesReads>][
   ["the listener being read", ON, { listener: { state: "reading" } }],
   ["the listener not readable", ON, { listener: { state: "failed" } }],
   ["the port taken", ON, { listener: read({ ...OFF_LISTENER, reason: "bind-failed", code: "EADDRINUSE" }) }],
+  [
+    "the address not there yet",
+    ON,
+    { listener: read({ ...OFF_LISTENER, reason: "bind-failed", code: "EADDRNOTAVAIL" }) },
+  ],
   ["no token", ON, { token: read({ set: false, usable: true }) }],
   ["the token being read", ON, { token: { state: "reading" } }],
   ["the token not readable", ON, { token: { state: "failed" } }],
@@ -523,6 +528,13 @@ const POINTS: Record<string, (string | null)[][]> = {
   ],
   "the port taken": [
     ["Set another listen address or port", "They can't be used now, for example because the port is taken", "Set…"],
+  ],
+  "the address not there yet": [
+    [
+      "Connect the listen address or change it",
+      "Starts within 2 seconds once this computer has it, such as by a tunnel",
+      "Set…",
+    ],
   ],
   "no token": [["Store the secret", "Give Agent Vault the same one for the messages service", "Set…"]],
   "the token being read": [["What messages need", "Checking…", null]],
@@ -1566,8 +1578,23 @@ test("MT2: a listener listening on another address or port than the saved docume
   assert.equal(listenerPollMs(ON, read(STATUS), before, 2), 2000);
 });
 
-test("MT2: a lasting difference (a bind that failed for another reason than the port in use, a refused address) ends the reading again once a second answer says the same, with what to do in its row", () => {
-  for (const code of ["EADDRNOTAVAIL", "EACCES"]) {
+test("MT2: an address the host does not have yet asks for it or another one, and says that the part goes on by itself; a job done meanwhile is read again, as it may change", () => {
+  const missing = { ...OFF_LISTENER, reason: "bind-failed" as const, code: "EADDRNOTAVAIL" };
+  const [row, ...others] = rowsOf(ON, { listener: read(missing) });
+  assert.deepEqual(shown(row!), [
+    "Connect the listen address or change it",
+    "Starts within 2 seconds once this computer has it, such as by a tunnel",
+    "Set…",
+  ]);
+  assert.deepEqual([row!.tone, row!.line?.state?.dot, others], ["warning", "busy", []]);
+  const status = jobKnown({ state: "active", retrying: true }, false);
+  assert.equal(phaseView(ON, status).key, "done");
+  assert.equal(statusPollMs(read(ON), status, 2000), 2000);
+  assert.equal(statusPollMs(read(ON), jobKnown({ state: "active" }, false), 2000), false);
+});
+
+test("MT2: a lasting difference (a bind the part does not try again, a refused address) ends the reading again once a second answer says the same, with what to do in its row", () => {
+  for (const code of ["EACCES", "EAFNOSUPPORT"]) {
     const failed = {
       state: "not-listening" as const,
       reason: "bind-failed" as const,
@@ -1725,8 +1752,9 @@ test("the listener's state is read again every 2 s while it differs from what th
       2000,
       String(activeIn),
     );
-  // The port in use, or a bind that failed without a code: the part tries it again until it binds (`bindRetried`).
-  for (const code of ["EADDRINUSE", null])
+  // The port in use, an address the host does not have yet, or a bind that failed without a code: the part tries it
+  // again until it binds (`bindRetried`).
+  for (const code of ["EADDRINUSE", "EADDRNOTAVAIL", null])
     assert.equal(
       listenerPollMs(ON, read(STATUS), { state: "not-listening", reason: "bind-failed", code, text: "" }, 2),
       2000,
