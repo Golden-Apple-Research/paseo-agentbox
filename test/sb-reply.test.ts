@@ -6,10 +6,11 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { setTokenRpc } from "../shared/switchboard/rpc";
 import { createHmac } from "node:crypto";
-import { settle } from "./harness";
+import { settle, until } from "./harness";
 import { wallAt, type FakeProject, type Host } from "./switchboard/harness";
 import { NOW, TOKEN, addAgent, badgeOf, clock, send, start, startOnFreePort, stored } from "./switchboard/stage2";
 import { dropRecord, putRecord, recordIn } from "./switchboard/thread-record";
+import { instructionsText } from "../server/switchboard/texts";
 
 const ALPHA: FakeProject = { projectId: "prj_aaaaaaaaaaaaaaaa", name: "Alpha", rootPath: "/projects/alpha" };
 const BETA: FakeProject = { projectId: "prj_bbbbbbbbbbbbbbbb", name: "Beta", rootPath: "/projects/beta" };
@@ -353,7 +354,7 @@ test("a Paseo error on the reply's send that repeats the reply text never puts t
 });
 
 test("the count comes before the send: a failed record write sends nothing, a failed send still uses up the reply", async (t) => {
-  const { host, thread, reply, refusal } = await ready(t, {}, { limits: { paseoCallMs: 100 } });
+  const { host, thread, reply, refusal } = await ready(t, {}, { limits: { paseoCreateMs: 100 } });
   const expected = await refusal();
   const holder = await thread();
   host.fail["agent.setMetadata"] = true;
@@ -363,18 +364,72 @@ test("the count comes before the send: a failed record write sends nothing, a fa
   assert.equal(unrecorded.body, expected.body);
   assert.deepEqual(sendsInto(host, "agent-1"), [], "nothing sent without the count");
   assert.equal(recordOf(host, holder).replies, 0);
-  // A send that fails, and one that never answers: each counted, answered 404.
+  // A send that fails, answered 404, and one that never answers: each counted.
   host.fail["agent.send"] = true;
   assert.equal((await reply(holder)).status, 404);
   host.fail["agent.send"] = false;
   host.hang["agent.send"] = true;
-  assert.equal((await reply(holder)).status, 404);
+  assert.equal((await reply(holder)).status, 504);
   host.hang["agent.send"] = false;
   assert.equal(recordOf(host, holder).replies, 2);
   // Three more replies, then the thread is used up: never more than 5 sends.
   for (let n = 3; n <= 5; n++) assert.equal((await reply(holder)).status, 202, `reply ${n}`);
   assert.equal((await reply(holder)).status, 404);
   assert.equal(sendsInto(host, "agent-1").length, 5);
+});
+
+test("a reply gets the time Paseo needs to open its closed origin agent again, longer than any other call", async (t) => {
+  const paseoCallMs = 100;
+  const { host, thread, reply } = await ready(t, {}, { limits: { paseoCallMs, paseoCreateMs: 60_000 } });
+  const holder = await thread();
+  // Paseo opens the agent before it queues the message and answers.
+  const ref = host.paseo.agents.ref;
+  host.paseo.agents.ref = (id: string) => ({
+    ...ref(id),
+    send: async (...args) => {
+      const began = performance.now();
+      await until(() => performance.now() > began + 3 * paseoCallMs, "longer than any other call may take");
+      return ref(id).send(...args);
+    },
+  });
+  assert.equal((await reply(holder)).status, 202);
+  assert.equal(sendsInto(host, "agent-1").length, 1);
+});
+
+test("a reply Paseo does not confirm in time may have arrived: the answer is no refusal, and says not to send it again", async (t) => {
+  const { host, thread, reply } = await ready(t, {}, { limits: { paseoCreateMs: 100 } });
+  const holder = await thread();
+  host.late["agent.send"] = true;
+  const answer = await reply(holder);
+  assert.deepEqual([answer.status, answer.body], [504, '{"error":"may have gone through"}']);
+  assert.ok(
+    host.logs.some((line) => line.includes(": 504 (send-unclear); error (TIME_LIMIT)")),
+    host.logs.join("\n"),
+  );
+  host.release("agent.send");
+  await until(() => host.completed("agent.send").length === 2, "the reply, delivered after the answer");
+  assert.match(instructionsText("http://127.0.0.1:1", ["Beta"], true, null), / 504 may have worked, do not repeat[,.]/);
+});
+
+test("a reply whose connection to Paseo is lost while it is under way may have arrived: no refusal either; an error Paseo answers is one", async (t) => {
+  for (const [code, expected] of [
+    ["DAEMON_CONNECTION_LOST", [504, "send-unclear"]],
+    ["AGENT_NOT_FOUND", [404, "send-failed"]],
+  ] as const) {
+    const { host, thread, reply } = await ready(t);
+    const holder = await thread();
+    const ref = host.paseo.agents.ref;
+    host.paseo.agents.ref = (id: string) => ({
+      ...ref(id),
+      send: () => Promise.reject(Object.assign(new Error("Connection lost"), { code })),
+    });
+    const [status, reason] = expected;
+    assert.equal((await reply(holder)).status, status, code);
+    assert.ok(
+      host.logs.some((line) => line.includes(`: ${status} (${reason}); error (${code})`)),
+      host.logs.join("\n"),
+    );
+  }
 });
 
 test("when the origin agent cannot be looked up, the answer is the same 404, nothing is used up, and the next reply is served", async (t) => {

@@ -54,10 +54,22 @@ within 7 days (SN4) and only while the pair is allowed; the count is written bef
 after it costs a reply and never lets a sixth through.
 A reply goes into the origin agent through Paseo's queue, only while it sits in the sending project; one to an archived
 or gone origin agent is counted and dropped.
+Its send gets the time a create gets (`paseoCreateMs`), as Paseo opens a closed origin agent before it answers.
+One without an answer by then, or whose connection to Paseo is lost meanwhile (`mayHaveWorked`), may still arrive, so it
+is not answered as refused (`send-unclear`, 504).
+A reply's `done` counts unless the reply was refused: then the agent stays open, unless an earlier reply said it, and can
+say it again while it has replies left.
 
 **Test:**
 
-- the cases of `test/sb-reply.test.ts` and `test/sb-same-project.test.ts`
+- the cases of `test/sb-reply.test.ts` and `test/sb-same-project.test.ts`, among them "a reply gets the time Paseo needs
+  to open its closed origin agent again, longer than any other call" and "a reply Paseo does not confirm in time may have
+  arrived: the answer is no refusal, and says not to send it again"
+- "a reply whose connection to Paseo is lost while it is under way may have arrived: no refusal either; an error Paseo
+  answers is one"
+- "a last answer Paseo refused does not mark the work done: the agent stays open and can say it again; one not confirmed
+  in time does, as it is not to be sent again"
+- "a last answer to an agent that is archived by then marks the work done all the same" (`test/sb-done.test.ts`)
 
 ### SN4
 
@@ -66,7 +78,8 @@ A thread record counts for no more than the part last counted: the part keeps ea
 threads screen take the higher count and done once either says so.
 They can take no other: the record is read, written and removed only through `ThreadState`
 (`server/switchboard/thread-state.ts`), whose one read (`held`) verifies the record and hands it out as fresh as its
-count, and whose reply count writes the record and the count in one step; no other file names the record's key, seal or
+count, and whose reply count writes the record and the count in one step (done goes into the
+count alone, after the send, and into the record with the next reply, if one comes); no other file names the record's key, seal or
 check (`test/thread-record-owner.test.ts`).
 The record in the metadata keeps Switchboard's format and MAC, so a record sealed with the part's secret replies here
 from its record as it stands, whoever sealed it.
@@ -86,7 +99,8 @@ count in `threads.json` only grows.
 - "the count outlives a restart: a record put back after it still takes no sixth reply"
 - "an open thread whose sealed record already counts 3 replies the part never sent replies here, up to the limit its record and this part's count allow"
 - "a count file that is not the part's keeps messages off, says so in the log, and changes nothing"
-- "a counted reply is written into the record and the count; an older record put back is read only as fresh as the count"
+- "a counted reply is written into the record and the count, done into the count; an older record put back is read only
+  as fresh as the count"
   (`test/sb-thread-state.test.ts`)
 - "no file but the thread record's owner, its test and the tests' one helper names the record's key, seal or check"
   (`test/thread-record-owner.test.ts`)

@@ -5,6 +5,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { setTokenRpc } from "../shared/switchboard/rpc";
+import type { Limits } from "../server/switchboard/limits";
 import type { FakeProject, Host } from "./switchboard/harness";
 import { turnAfter } from "./switchboard/runs";
 import { TOKEN, addAgent, badgeOf, send, start, startOnFreePort } from "./switchboard/stage2";
@@ -27,6 +28,7 @@ async function ready(
   t: TestContext,
   rule: Record<string, unknown> = { archiveWhenDone: true },
   over: Record<string, unknown> = {},
+  limits: Partial<Limits> = {},
 ) {
   const initial = {
     stage2Enabled: true,
@@ -35,7 +37,7 @@ async function ready(
     rateLimitPerHour: 100,
     ...over,
   };
-  const { host, settings } = await startOnFreePort(t, initial);
+  const { host, settings } = await startOnFreePort(t, initial, { limits });
   const port = settings.listenPort;
   await host.rpc(setTokenRpc.name, { token: TOKEN });
   for (const project of [ALPHA, BETA, GAMMA]) host.projects.set(project.projectId, project);
@@ -99,13 +101,44 @@ test("a message agent that has not marked its work done stays open: no reply, a 
   assert.deepEqual(archived(host), [holder]);
 });
 
-test("done is kept in the sealed thread record and stays set: a later plain reply does not clear it", async (t) => {
+test("done stays set and is kept in the sealed thread record from the next reply on: a later plain reply does not clear it", async (t) => {
   const { host, thread, reply, turnEnds } = await ready(t);
   const holder = await thread();
   await reply(holder, { done: true });
-  assert.equal((recordIn(host.agents.get(holder)!.metadata) as Record<string, unknown>).done, true);
   await reply(holder);
   assert.equal((recordIn(host.agents.get(holder)!.metadata) as Record<string, unknown>).done, true);
+  await turnEnds(holder);
+  assert.deepEqual(archived(host), [holder]);
+});
+
+test("a last answer Paseo refused does not mark the work done: the agent stays open and can say it again; one not confirmed in time does, as it is not to be sent again", async (t) => {
+  const { host, port, headers, thread, reply, turnEnds } = await ready(t, undefined, {}, { paseoCreateMs: 100 });
+  const last = async (holder: string) => {
+    const body = JSON.stringify({ text: "The invoice is fine.", done: true });
+    return (await send(port, { path: "/reply", headers: headers(holder), body })).status;
+  };
+  const refused = await thread();
+  host.fail["agent.send"] = true;
+  assert.equal(await last(refused), 404);
+  host.fail["agent.send"] = false;
+  await turnEnds(refused);
+  assert.deepEqual(archived(host), []);
+  await reply(refused, { done: true });
+  await turnEnds(refused);
+  assert.deepEqual(archived(host), [refused], "sent again");
+  const unclear = await thread();
+  host.hang["agent.send"] = true;
+  assert.equal(await last(unclear), 504);
+  host.hang["agent.send"] = false;
+  await turnEnds(unclear);
+  assert.deepEqual(archived(host), [refused, unclear]);
+});
+
+test("a last answer to an agent that is archived by then marks the work done all the same", async (t) => {
+  const { host, thread, reply, turnEnds } = await ready(t);
+  const holder = await thread();
+  host.agents.get("agent-1")!.archivedAt = "2026-12-05T10:00:00.000Z";
+  await reply(holder, { done: true });
   await turnEnds(holder);
   assert.deepEqual(archived(host), [holder]);
 });

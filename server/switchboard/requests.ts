@@ -171,23 +171,28 @@ async function message(
  * message started can reply on its thread. The reply is counted before anything is sent, then goes into the thread's
  * origin agent. Runs inside the sending project's queue: the record is read there, and only a holder placed in the
  * record's target project gets past its decision, so every reply on one thread runs in that one project's queue, one
- * after another. `done` marks the holder's work done in the same count.
+ * after another. `done` marks the holder's work done once the reply was sent, dropped, or not confirmed (the agent is told
+ * not to send it again): an answer Paseo refused reached nobody, and its agent has to stay open, to give it again or, with
+ * no reply left, for the user to read.
  */
 async function reply(ctx: RequestContext, subject: RequestSubject, text: string, done: boolean): Promise<Answered> {
-  const counted = await countReply(ctx, done);
+  const counted = await countReply(ctx);
   subject.thread = counted.thread;
   if (!counted.ok) return counted;
   const record = counted.counted;
   // The origin agent was archived or is gone: the reply is counted and dropped.
-  if (counted.origin.state !== "open")
-    return answered(RESPONSES.replied, detailText.discarded(record.fromAgent, counted.origin.state));
+  const sent =
+    counted.origin.state === "open"
+      ? await sendReply(ctx, record, text)
+      : { ok: true as const, dropped: counted.origin.state };
   // Refused here, the reply stays counted, as after a failed send.
-  const sent = await sendReply(ctx, record, text);
-  if (!sent.ok) return sent;
-  return answered(
-    RESPONSES.replied,
-    sent.dropped === null ? null : detailText.discarded(record.fromAgent, sent.dropped),
-  );
+  if (!sent.ok && sent.reason !== "send-unclear") return sent;
+  const unmarked = done
+    ? await ctx.threads.markDone(counted.thread, record, () => ctx.clock()).then(() => null, detailText.notMarkedDone)
+    : null;
+  if (!sent.ok) return { ...sent, detail: detailText.joined([sent.detail, unmarked]) };
+  const discarded = sent.dropped === null ? null : detailText.discarded(record.fromAgent, sent.dropped);
+  return answered(RESPONSES.replied, detailText.joined([discarded, unmarked]));
 }
 
 /**
@@ -209,7 +214,7 @@ async function newSchedule(
     // create counts toward the cap in memory, for the create's own time limit and one more.
     const window = 2 * ctx.limits.cliMs;
     ctx.unclear.add(ctx.sender.projectId, created.random, ctx.clock().getTime() + window);
-    return refuse("cli-failed", detailText.joined([created.failure, detailText.unclear(window)]));
+    return refuse("cli-unclear", detailText.joined([created.failure, detailText.unclear(window)]));
   }
   subject.schedule = created.id;
   const push = await tellOwnerOfSchedule(ctx, created.id);
