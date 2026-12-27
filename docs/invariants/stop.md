@@ -113,6 +113,7 @@ and a deletion removes it last, so the plugin never leaves such a pair: only a d
 What a save cut off there left beside the files, the client secret in it, goes with the next save and with a deletion.
 The same holds for the proxy CA and its record: a CA file its record does not describe is not used after a restart, unless the record names it as the CA before the changed one.
 Then only the changed CA's file did not land: launches keep the one they had, and the changed one is fetched again at once and told as changed; a launch meanwhile waits for that fetch as for a first one.
+Each file, of a pair or alone, is written beside its place and is on the disk whole before it takes its name (`server/data-dir.ts`).
 
 **Test:**
 
@@ -124,6 +125,7 @@ Then only the changed CA's file did not land: launches keep the one they had, an
   record is told as changed after a restart, also when the record from before could not be brought back or the process
   ended in between", "a launch right after a start that finds only the CA before the changed one waits for the changed
   one, and keeps the one before when the proxy hands out none" in `test/proxy-ca.test.ts`
+- "a written file is on the disk whole before it takes its name" in `test/data-dir.test.ts`
 
 ### P5
 
