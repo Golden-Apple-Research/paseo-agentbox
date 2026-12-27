@@ -843,6 +843,19 @@ it take nightlies; `--registry <url>` takes another registry. Set either in a dr
 [update](#box-mode-update) keeps: `systemctl --user edit paseo-box-updater.service`, there `[Service]`, an empty
 `ExecStart=` and the changed one. A change in the unit itself makes `setup.sh update` refuse.
 
+## Box mode: plugins from a Git source
+
+In box mode Paseo installs and updates no plugin from a Git source (`github:owner/repo`, an address of a repository, or
+one of Paseo's directory that names a Git commit): its Git has no way to the network there and writes no folder
+of the daemon's ([Security](security.md#box-mode-paseos-own-git)). The plugin store shows "Git command failed" with a
+sentence that says so; *Retry* changes nothing.
+
+- **Install it from npm** where the plugin has a package (`npm:<package>`). That works unless the package itself
+  depends on something from Git.
+- **One that is installed already** runs on but stays at its version, also when an update closes a security hole. Look
+  at its repository yourself, or remove the plugin and install its npm package. Paseo
+  deletes the plugin's settings with it, so note them first.
+
 ## Box mode: Podman over its socket
 
 In box mode the daemon runs as the boxes' user, which cannot run your rootless Podman itself. It reaches Podman over the
