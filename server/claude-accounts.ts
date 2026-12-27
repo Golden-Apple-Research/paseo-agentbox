@@ -3,27 +3,33 @@ import type { UsageAccount, UsageScope } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
 import {
   accountAtOpen,
+  accountNow,
   accountState,
+  carriedOver,
   CHECK_EVERY_MS,
   classify,
   decideSwitch,
   failedCheck,
+  homeAccount,
   limitChecks,
   limitedUntil,
   limitEnded,
-  limitModel,
   MINUTE,
   modelOfAgent,
   overrideHolds,
   recommend,
   resumeAccount,
+  stands,
   stateFor,
   type CheckAnswer,
+  type Move,
   type Override,
   type Reading,
+  type Standing,
   type Waiting,
 } from "../shared/claude-model";
 import {
+  claudeBackRpc,
   claudeCheckRpc,
   claudeReopenRpc,
   claudeStatusRpc,
@@ -34,15 +40,16 @@ import {
   ACCOUNT_ENV,
   ACCOUNT_NAME,
   accountLabel,
-  chosenAccount,
+  accountOrder,
   claudeSettingsDefinition,
   DEFAULT_CLAUDE_SETTINGS,
   gatewayRoute,
   gatewayUrlProblem,
   probeUrl,
   type ClaudeSettings,
+  type AccountOrder,
 } from "../shared/claude-settings";
-import { CONTINUE_PROMPT, NO_GATEWAY, notifications } from "../shared/claude-texts";
+import { CONTINUE_PROMPT, type HintWay, NO_GATEWAY, notifications } from "../shared/claude-texts";
 import { paseoTime } from "../shared/paseo-values";
 import { probe as realProbe } from "./claude-probe";
 import { ClaudeStore } from "./claude-store";
@@ -230,6 +237,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
   const store = new ClaudeStore(deps.data, log, (ms, task) => void lifetime.later(ms, task));
   const handle = host.registerSettings(claudeSettingsDefinition);
   let settings: ClaudeSettings = DEFAULT_CLAUDE_SETTINGS;
+  /** Whether saved settings were applied, so `settings` are not the defaults. */
+  let applied = false;
   /** Counts the changes of the gateway address, so one that is taken back counts too. */
   let addresses = 0;
   const inFlight = new Map<string, Promise<Reading | null>>();
@@ -324,12 +333,13 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
   }
 
   /**
-   * Records the agent's move to another account, unless `decision` no longer holds; whether it did.
+   * Records the move of an agent of `projectId` to another account, its project's or its own, unless `decision` no longer
+   * holds; whether it did.
    * Once the stop has begun the record still lands (P2): the agent opens on that account next time.
    */
-  async function move(decision: Decided, override: Override): Promise<boolean> {
+  async function move(decision: Decided, projectId: string | null, made: Move): Promise<boolean> {
     if (staleBecause(decision)) return false;
-    await store.setOverride(decision.agentId, override);
+    await store.addMove(decision.agentId, projectId, made);
     return true;
   }
 
@@ -401,7 +411,16 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
     }
     const next = state.values as ClaudeSettings;
     if (next.gatewayUrl !== settings.gatewayUrl) addresses++;
+    const before = applied ? settings : null;
     settings = next;
+    applied = true;
+    // Forgotten now, not only passed over, so a change taken back later does not bring a move back.
+    void store.keepMoves((projectId, move) => carriedOver(move, accountOrder(settings, projectId), settings.accounts));
+    // Another first account is the user's choice: an agent may go to it at once, also where it was moved off it lately.
+    if (before !== null) {
+      const first = (s: ClaudeSettings, projectId: string | null) => accountOrder(s, projectId).first;
+      void store.forgetLeft(agentsOf((projectId) => first(before, projectId) !== first(settings, projectId)));
+    }
     // While no address is set, or none that can be asked, there are no other checks: those of the last one stay.
     const { gatewayUrl } = settings;
     const moved = gatewayUrl !== "" && gatewayUrlProblem(gatewayUrl) === null && store.keepGateway(gatewayUrl, now());
@@ -458,9 +477,47 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
     return accountState(limitHistory(account, model), now()).kind === "ok";
   }
 
-  /** Whether a move still holds by the checks now (`overrideHolds`), judged for the model of the move. */
+  /**
+   * What an agent of `projectId` has now, by the settings `s` and the moves made: every judgment of an agent's account
+   * starts from it. A move made under an order is judged only with
+   * the order of its project.
+   */
+  function standingOf(s: ClaudeSettings, agentId: string, projectId: string | null): Standing {
+    return {
+      order: accountOrder(s, projectId),
+      place: store.place(projectId),
+      override: store.override(agentId),
+      left: store.left(agentId),
+    };
+  }
+
+  /** The agents of the projects `of` names (null: without one): those opened since the start, and those the files name. */
+  function agentsOf(of: (projectId: string | null) => boolean): string[] {
+    const known: Iterable<[string, { projectId?: string | null }]>[] = [
+      agents,
+      Object.entries(store.overrides()),
+      Object.entries(store.waiting()),
+    ];
+    const ids = known.flatMap((all) =>
+      [...all].filter(([, { projectId }]) => projectId !== undefined && of(projectId)).map(([id]) => id),
+    );
+    return [...new Set(ids)];
+  }
+
+  /** The accounts an agent may be moved to by `order`: those that may be chosen by themselves, and its first. */
+  const mayGet = ({ first, names }: AccountOrder): string[] =>
+    settings.accounts
+      .filter(({ name, autoSelect }) => name === first || (autoSelect && names?.includes(name) !== false))
+      .map(({ name }) => name);
+
+  /**
+   * Whether the model of an agent's own move still says what the agent uses: for a move made under an order while there is
+   * one, for one from before while it holds by the checks now (`overrideHolds`), judged for that model.
+   */
   function moveHolds(override: Override): boolean {
+    if (override.order !== undefined) return true;
     return overrideHolds(override, {
+      order: accountOrder(settings, null),
       accounts: settings.accounts,
       histories: store.histories(),
       modelChecks: store.modelChecks(),
@@ -564,9 +621,11 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
     Object.entries(store.waiting()).some(([agentId, { projectId }]) => {
       const model = modelFor(agentId);
       const view = model ? { model, checks: store.modelChecks() } : null;
-      const own = [chosenAccount(settings, projectId), store.override(agentId)?.account];
+      const standing = standingOf(settings, agentId, projectId);
+      const own = [homeAccount(standing, settings.accounts), standing.override?.account];
+      const { names } = standing.order;
       return settings.accounts.some(({ name, autoSelect }) => {
-        if (!autoSelect && !own.includes(name)) return false;
+        if ((!autoSelect || names?.includes(name) === false) && !own.includes(name)) return false;
         const { kind } = stateFor(store.histories(), name, now(), view);
         return kind !== "limited" && (kind !== "ok" || (model !== null && !modelRoom(name, model)));
       });
@@ -751,9 +810,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
             const waiting = decision.waiting;
             if (!waiting) return null;
             const pick = resumeAccount({
-              waiting,
-              chosen: chosenAccount(decision.settings, waiting.projectId),
-              override: store.override(agentId),
+              from: waiting.from,
+              standing: standingOf(decision.settings, agentId, waiting.projectId),
               autoSwitch: decision.settings.autoSwitch,
               accounts: decision.settings.accounts,
               histories: store.histories(),
@@ -803,20 +861,20 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
           // Decided again on what holds after the look.
           pick = judge();
           if (!pick || pick.account !== name || (model && !modelRoom(name, model))) continue;
-          const { account, newOverride, decision, waiting } = pick;
+          const { account, move: made, decision, waiting } = pick;
           // Its move is kept, with its model, so its open after the reload gets the account named here.
-          if (newOverride && !(await step("resume: move", move(decision, newOverride)))) continue;
+          if (made && !(await step("resume: move", move(decision, waiting.projectId, made)))) continue;
           const outcome = await step("resume: go on", goOn(paseo, decision));
           // The move holds whatever came of it, so it is in the switch log, with whether the agent was told.
-          if (newOverride) {
+          if (made) {
             const continued = outcome.kind === "done";
             await step(
               "resume: record the move",
               store.addSwitch({
-                at: newOverride.at,
+                at: made.at,
                 agentId,
                 projectName: waiting.projectName,
-                from: newOverride.from,
+                from: made.from,
                 to: account,
                 reason: "limit",
                 continued,
@@ -843,18 +901,18 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
             );
             notify(
               `resume:${agentId}:${waiting.since}`,
-              newOverride
-                ? notifications.moveFailed(label(newOverride.from), label(account))
+              made
+                ? notifications.moveFailed(label(made.from), label(account))
                 : notifications.resumeFailed(label(account)),
               agentId,
             );
             continue;
           }
           log(logLine`agent ${outside(agentId)} goes on with Claude account ${outside(account)}`);
-          if (newOverride)
+          if (made)
             notify(
-              `switch:${agentId}:${newOverride.until}`,
-              notifications.switched(label(newOverride.from), label(account), newOverride.until, newOverride.at),
+              `switch:${agentId}:${made.until}`,
+              notifications.switched(label(made.from), label(account), made.until, made.at, staysThere(made)),
               agentId,
             );
           notify(`resume:${agentId}:${waiting.since}`, notifications.resumed(label(account)), agentId);
@@ -874,18 +932,19 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       .catch((error: unknown) => log(logLine`could not send a notification: ${failure(error)}`));
   }
 
+  /** Whether the agent's whole project is on the account of its move, so the notice says that it stays there. */
+  const staysThere = (made: Move) => made.goes.with !== "agent";
+
   /** The account an agent would get if it opened now, without any switch: for "reopen to change". */
   function expectedFor(agentId: string, record: AgentRecord): string | null {
-    const override = store.override(agentId);
-    const input = {
+    return accountNow({
+      standing: standingOf(settings, agentId, record.projectId),
       accounts: settings.accounts,
       histories: store.histories(),
       model: modelFor(agentId),
       modelChecks: store.modelChecks(),
       now: now(),
-    };
-    if (override && overrideHolds(override, input)) return override.account;
-    return chosenAccount(settings, record.projectId);
+    });
   }
 
   /**
@@ -939,14 +998,15 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       // Checked first, side by side and not for long: an account whose limit ended since its last
       // check, so a start right after the reset gets it rather than another account or a full one;
       // and, for an agent whose model has limits of its own, the accounts it may get, with that model.
-      const override = store.override(request.agentId);
-      const near = [
-        ...new Set([chosenAccount(settings, facts?.projectId ?? null), override?.account, override?.from]),
-      ].filter((n): n is string => !!n);
+      const projectId = facts?.projectId ?? null;
+      const { override, ...standing } = standingOf(settings, request.agentId, projectId);
+      const near = [...new Set([homeAccount(standing, settings.accounts), override?.account, override?.from])].filter(
+        (n): n is string => !!n,
+      );
       const fresh: Array<[string, number, string | null]> = near
         .filter((name) => limitEnded(store.history(name), now()))
         .map((name) => [name, 0, null]);
-      const far = settings.autoSwitch ? settings.accounts.filter((a) => a.autoSelect).map((a) => a.name) : [];
+      const far = settings.autoSwitch ? mayGet(standing.order) : [];
       for (const m of new Set([model, override?.model].filter((x): x is string => !!x))) {
         for (const name of new Set([...near, ...far]))
           fresh.push([name, roundAge(name, m, CHECK_EVERY_MS - MINUTE), m]);
@@ -973,8 +1033,7 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       /** What the open gets by the checks there are at `at`, with the settings `s`. */
       const opensWith = (s: ClaudeSettings, at: number) =>
         accountAtOpen({
-          chosen: chosenAccount(s, facts?.projectId ?? null),
-          override: store.override(request.agentId),
+          standing: standingOf(s, request.agentId, projectId),
           autoSwitch: s.autoSwitch,
           accounts: s.accounts,
           histories: store.histories(),
@@ -985,7 +1044,7 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       // At its account's limit it may get each of the others: one whose last check is old, as with the timed checks off,
       // counts as not checked and would be passed over, or be taken though it is full by now.
       const others = (): typeof fresh => {
-        const { account: own, newOverride: move } = opensWith(settings, now());
+        const { account: own, move } = opensWith(settings, now());
         const view = model ? { model, checks: store.modelChecks() } : null;
         const full = move?.from ?? own;
         if (full === null || stateFor(store.histories(), full, now(), view).kind !== "limited") return [];
@@ -1012,12 +1071,15 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         return null;
       }
       const at = now();
-      const { account, newOverride, endOverride } = opensWith(decidedOn, at);
-      if (endOverride && !newOverride) {
+      const { account, move: made, endOverride } = opensWith(decidedOn, at);
+      if (endOverride && !made) {
+        const ended = store.override(request.agentId);
         void store.setOverride(request.agentId, null);
-        log(
-          logLine`agent ${outside(request.agentId)} is back on its usual Claude account: the one it was moved off has room again`,
-        );
+        // One made under an order ends with a change of the settings, which needs no word.
+        if (ended?.order === undefined && ended !== null && ended.until > at)
+          log(
+            logLine`agent ${outside(request.agentId)} is back on its usual Claude account: the one it was moved off has room again`,
+          );
       }
       if (!account) {
         agents.delete(request.agentId);
@@ -1028,9 +1090,9 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         projectId: facts?.projectId ?? null,
         projectName: facts?.projectName ?? null,
       });
-      if (newOverride) {
-        const { from } = newOverride;
-        void move(decision, newOverride);
+      if (made) {
+        const { from } = made;
+        void move(decision, projectId, made);
         void store.addSwitch({
           at,
           agentId: request.agentId,
@@ -1044,8 +1106,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
           logLine`agent ${outside(request.agentId)} opens with Claude account ${outside(account)}: ${outside(from)} is at its limit`,
         );
         notify(
-          `open:${request.agentId}:${newOverride.until}`,
-          notifications.switched(label(from), label(account), newOverride.until, at),
+          `open:${request.agentId}:${made.until}`,
+          notifications.switched(label(from), label(account), made.until, at, staysThere(made)),
           request.agentId,
         );
       }
@@ -1066,8 +1128,8 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
 
   /**
    * After a turn that failed: checks the agent's account now. At its limit, with automatic
-   * switching on, the agent gets the account that lasts longest, is opened again with it and told
-   * to go on; at most once per cooldown. With every account full it waits for one with room.
+   * switching on, the agent gets the next account (`decideSwitch`), is opened again with it and told to go on. With none to
+   * go on with it waits for one with room.
    * Otherwise a notification says when an account is free. Reads nothing of the turn but whether
    * it failed. The accounts it may move to are checked first, unless their last check is recent, and
    * for an agent whose model has limits of its own also with that model, as at an open: Paseo may name
@@ -1095,9 +1157,9 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       if (!settings.autoSwitch || stateFor(store.histories(), from, now(), view).kind !== "limited") continue;
       // Only a recent check shows whether another account has room, which one may lack after a change of the address or
       // with the timed checks off, and only one with its model whether it has room for it.
-      const others = settings.accounts
-        .filter((a) => a.autoSelect && a.name !== from)
-        .flatMap(({ name }) => (model ? [null, model] : [null]).map((of) => ({ name, of })));
+      const others = mayGet(accountOrder(settings, record.projectId))
+        .filter((name) => name !== from)
+        .flatMap((name) => (model ? [null, model] : [null]).map((of) => ({ name, of })));
       await step(
         "turn: check the others",
         Promise.all(
@@ -1119,38 +1181,57 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
     if (decided.changes !== before) return;
     const decidedOn = decided.settings;
     const at = now();
-    const override = store.override(agentId);
+    const standing = standingOf(decidedOn, agentId, record.projectId);
+    const { override } = standing;
     const forModel = { model, modelChecks: store.modelChecks() };
     const decision = decideSwitch({
       from,
+      standing,
       autoSwitch: decidedOn.autoSwitch,
       accounts: decidedOn.accounts,
       histories: store.histories(),
-      lastSwitchAt: override?.at ?? null,
       now: at,
       ...forModel,
     });
     switch (decision.kind) {
       case "not-limited":
         return;
-      case "off":
-      case "cooldown": {
+      case "off": {
         const view = model ? { model, checks: forModel.modelChecks } : null;
         const state = stateFor(store.histories(), from, at, view);
         if (state.kind !== "limited") return;
-        const other = recommend(decidedOn.accounts, store.histories(), at, [from], view);
+        const { accounts } = decidedOn;
+        const { order } = standing;
+        const project = homeAccount(standing, accounts);
+        const alone =
+          override?.account === from &&
+          accountNow({ ...forModel, standing, accounts, histories: store.histories(), now: at }) === from;
+        // Its next open gives it its project's account, where that is another one: named first, when it has room.
+        const reopen =
+          project !== null && project !== from && stateFor(store.histories(), project, at, view).kind === "ok";
+        const pick = reopen ? null : recommend(accounts, store.histories(), at, [from], view, order.names);
+        const other = reopen ? project : pick?.kind === "pick" ? pick.name : null;
+        // The first account is chosen already: a project moved off it is put back.
+        const back = other !== null && other === order.first && project !== order.first;
+        const way: HintWay = reopen
+          ? "reopen"
+          : back
+            ? "back"
+            : alone && override.order === undefined
+              ? "choose and reopen"
+              : "choose";
         // One for all agents on the account with the same model, which decides what other account has room, but one of its
-        // own for a moved one: it has another way on.
-        const moved = override?.account === from && moveHolds(override);
+        // own for an agent moved alone, and for a project moved or with an order of its own: they have another way on.
+        const whose = alone
+          ? `agent:${agentId}`
+          : order.own || reopen || project !== order.first
+            ? `project:${record.projectId ?? ""}`
+            : from;
         notify(
-          `hint:${moved ? agentId : from}:${model ?? ""}:${state.until}`,
-          notifications.hint(label(from), state.until, other.kind === "pick" ? label(other.name) : null, at, moved),
+          `hint:${whose}:${model ?? ""}:${state.until}`,
+          notifications.hint(label(from), state.until, other === null ? null : { name: label(other), way }, at),
           agentId,
         );
-        if (decision.kind === "cooldown")
-          log(
-            logLine`agent ${outside(agentId)} stopped at the limit of ${outside(from)} again; not moved within the cooldown`,
-          );
         return;
       }
       case "all-full": {
@@ -1176,27 +1257,18 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         return;
       }
       case "switch": {
-        const moved = await step(
-          "turn: move",
-          move(decided, {
-            account: decision.to,
-            from,
-            until: decision.limitedUntil,
-            at,
-            ...limitModel(store.histories(), from, at, model ? { model, checks: forModel.modelChecks } : null),
-          }),
-        );
-        if (!moved) return;
+        const { account: to, until } = decision.move;
+        if (!(await step("turn: move", move(decided, record.projectId, decision.move)))) return;
         lifetime.background(async () => {
           const outcome = await step("turn: go on", goOn(paseo, decided));
           if (outcome.kind === "failed") {
             log(
-              logLine`agent ${outside(agentId)} moved to Claude account ${outside(decision.to)} but could not be opened again and told to go on: ${failure(outcome.error)}`,
+              logLine`agent ${outside(agentId)} moved to Claude account ${outside(to)} but could not be opened again and told to go on: ${failure(outcome.error)}`,
             );
           }
           if (outcome.kind === "stale") {
             log(
-              logLine`agent ${outside(agentId)} moved to Claude account ${outside(decision.to)}; not opened again and told to go on, as ${outside(outcome.why)}`,
+              logLine`agent ${outside(agentId)} moved to Claude account ${outside(to)}; not opened again and told to go on, as ${outside(outcome.why)}`,
             );
           }
           const continued = outcome.kind === "done";
@@ -1208,7 +1280,7 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
                 agentId,
                 projectName: record.projectName,
                 from,
-                to: decision.to,
+                to,
                 reason: "limit",
                 continued,
               }),
@@ -1217,14 +1289,14 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
             log(logLine`could not handle the failed turn of agent ${outside(agentId)}: ${failure(error)}`);
             return;
           }
-          log(logLine`agent ${outside(agentId)} moved from Claude account ${outside(from)} to ${outside(decision.to)}`);
+          log(logLine`agent ${outside(agentId)} moved from Claude account ${outside(from)} to ${outside(to)}`);
           // Not when it was not told for the decision no longer held.
           if (outcome.kind === "stale") return;
           notify(
-            `switch:${agentId}:${decision.limitedUntil}`,
+            `switch:${agentId}:${until}`,
             continued
-              ? notifications.switched(label(from), label(decision.to), decision.limitedUntil, at)
-              : notifications.moveFailed(label(from), label(decision.to)),
+              ? notifications.switched(label(from), label(to), until, at, staysThere(decision.move))
+              : notifications.moveFailed(label(from), label(to)),
             agentId,
           );
         });
@@ -1283,6 +1355,10 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
         from: w.from,
         since: w.since,
       })),
+      places: store
+        .places()
+        .filter(({ projectId, place }) => stands(place, accountOrder(settings, projectId), settings.accounts))
+        .map(({ projectId, place }) => ({ projectId, ...place, order: [...place.order] })),
       checking: round !== null || inFlight.size > 0,
       now: now(),
     };
@@ -1351,6 +1427,21 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
       ),
     );
     return { reopened: ids.length - failed, failed };
+  });
+
+  host.handle(claudeBackRpc, async ({ projectId }, { paseo }) => {
+    seen(paseo);
+    await ready;
+    // Its agents may be on accounts of their own, and may get the first one again at once.
+    const ids = agentsOf((id) => id === projectId);
+    await Promise.all([
+      store.keepMoves((id, move) => (id === projectId ? null : move)),
+      store.forgetLeft(ids),
+      ...ids.map((id) => store.setOverride(id, null)),
+    ]);
+    // One that waits may have an account with room now.
+    resumeWaiting();
+    return status();
   });
 
   host.registerUsageSource({

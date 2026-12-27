@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { View } from "react-native";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -13,15 +13,17 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { ADD_ACCOUNT, CHECK_EVERY } from "../shared/claude-texts";
-import { claudeCheckRpc, claudeReopenRpc, claudeStatusRpc, type ClaudeStatus } from "../shared/claude-rpc";
+import { claudeBackRpc, claudeCheckRpc, claudeReopenRpc, type ClaudeStatus } from "../shared/claude-rpc";
 import {
   ACCOUNT_PLACEHOLDER,
   addAccount,
+  accountOrder,
   addAccountProblem,
   canAddAccount,
   claudeSettingsDefinition,
   removeAccount,
   setProjectAccount,
+  useAccount as withActive,
   type ClaudeAccount,
   type ClaudeSettings,
 } from "../shared/claude-settings";
@@ -59,8 +61,21 @@ import {
 import { meterColor, quietTextColor } from "./colors";
 import { useDialogWrite } from "./dialog-write";
 import { CORNERS } from "./edges";
+import { useClaudeStatus } from "./claude-status";
 import { CLAUDE_STATUS_KEY } from "./keys";
-import { InfoSection, List, OVER_ROW, ReadingSection, underText, type HeadAction, type ListRow } from "./list";
+import {
+  InfoSection,
+  List,
+  OVER_ROW,
+  ReadingSection,
+  RowMore,
+  underText,
+  type HeadAction,
+  type ListRow,
+  type RowAction,
+} from "./list";
+import { OrderDialog } from "./order-dialog";
+import { CHANGE_ORDER, type HomeRow, orderOffered, orderRow, SET_OWN_ORDER, USE_ORDER_FOR_ALL } from "./order-view";
 import { readAgainHead, showAnew } from "./read-again";
 import { RemoveRow } from "./remove-row";
 import { useSettingsUpdater } from "./settings-store";
@@ -70,12 +85,6 @@ import { useTabProjects } from "./tab-projects";
 import { SAVE_TEXTS } from "./ui-texts";
 import { AttentionCard, Button, Notice, ProjectMark, Prose, SaveLine, StatusPill } from "./visuals";
 import { Field, grow, Words } from "./words";
-
-/** The server's view of the accounts, read again every minute while the tab is open. */
-export function useClaudeStatus() {
-  const getStatus = useRpc(claudeStatusRpc);
-  return useQuery({ queryKey: CLAUDE_STATUS_KEY, queryFn: () => getStatus({}), refetchInterval: 60_000 });
-}
 
 export function ClaudeScreen(props: PluginSurfaceProps) {
   return <ClaudeAccounts key={props.host.id} {...props} />;
@@ -181,7 +190,9 @@ function ClaudeAccounts({ theme, host }: PluginSurfaceProps) {
       addIsNext={!gateway.first}
     />
   );
-  const projectsPart = hasAccounts ? <Projects key="projects" {...shared} hostId={host.id} /> : null;
+  const projectsPart = hasAccounts ? (
+    <Projects key="projects" {...shared} status={data} now={now} hostId={host.id} />
+  ) : null;
   const limitPart = hasAccounts ? <AtTheLimit key="limit" {...shared} status={data} now={now} /> : null;
   const gatewayPart = <Gateway key="gateway" {...shared} view={gateway} />;
   // What has to be set first stands first (L26); its key keeps it the same part where it moves down once it is set.
@@ -239,7 +250,7 @@ function Accounts({
     label: "Use",
     onPress: () => {
       setUsed(name);
-      void save((v) => ({ ...v, activeAccount: name }));
+      void save((v) => withActive(v, name));
     },
   });
   const rows = accountRows(values, status, now).map((row, slot): ListRow => {
@@ -642,17 +653,64 @@ function AddAccount({
   );
 }
 
-/** The projects: a row for each with an account of its own, and one for all the others, which opens them. */
-function Projects({ hostId, values, saveChanged, theme }: Shared & { hostId: string }) {
+/**
+ * The projects: a row for each with an account of its own or moved to one at a limit, and one for all the others, which
+ * opens them.
+ */
+function Projects({
+  hostId,
+  values,
+  saveChanged,
+  status,
+  now,
+  theme,
+}: Shared & { hostId: string; status: ClaudeStatus | null; now: number }) {
   const { projects, refs } = useTabProjects(hostId);
-  const { own, rest } = projectRows(values, projects);
-  const rows: ListRow[] = own.map(({ project, line }) => ({
+  const goBack = useRpc(claudeBackRpc);
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const [going, setGoing] = useState<ReadonlySet<string | null>>(new Set());
+  const [ordering, setOrdering] = useState<{ id: string; title: string } | null>(null);
+  const { own, none, rest } = projectRows(values, status, projects, now);
+  const send = async (id: string | null) => {
+    setGoing((all) => new Set([...all, id]));
+    try {
+      await showAnew(queryClient, CLAUDE_STATUS_KEY, () => goBack({ projectId: id }));
+    } catch (error) {
+      toast.error(messageOf(error));
+    } finally {
+      setGoing((all) => new Set([...all].filter((other) => other !== id)));
+    }
+  };
+  const wayBack = (id: string | null, { back }: HomeRow): RowAction | null =>
+    back === null ? null : { label: back, disabled: going.has(id), onPress: () => void send(id) };
+  const rows: ListRow[] = own.map(({ project, ...row }) => ({
     key: project.id,
     lead: { project: project.id, refs },
     title: project.title,
-    line,
-    more: <ProjectAccount id={project.id} label="Claude account" values={values} saveChanged={saveChanged} />,
+    line: row.line,
+    action: wayBack(project.id, row),
+    more: (
+      <>
+        <ProjectAccount id={project.id} label="Claude account" values={values} saveChanged={saveChanged} />
+        <ProjectOrder
+          project={project}
+          values={values}
+          saveChanged={saveChanged}
+          order={() => setOrdering({ id: project.id, title: project.title })}
+          theme={theme}
+        />
+      </>
+    ),
   }));
+  if (none !== null)
+    rows.push({
+      key: "none",
+      lead: { icon: "Folder" },
+      title: "Agents without a project",
+      line: none.line,
+      action: wayBack(null, none),
+    });
   if (rest !== null)
     rows.push({
       key: "others",
@@ -671,11 +729,47 @@ function Projects({ hostId, values, saveChanged, theme }: Shared & { hostId: str
   return (
     <InfoSection title="Projects" info={PROJECTS_INFO} lines="paseo" theme={theme}>
       <List
-        rows={rows.length === 0 ? [{ key: "none", title: "No projects on this host yet" }] : rows}
+        rows={rows.length === 0 ? [{ key: "empty", title: "No projects on this host yet" }] : rows}
         lines="paseo"
         theme={theme}
       />
+      {ordering === null ? null : (
+        <OrderDialog
+          project={ordering}
+          values={values}
+          saveChanged={saveChanged}
+          close={() => setOrdering(null)}
+          theme={theme}
+        />
+      )}
     </InfoSection>
+  );
+}
+
+/** A project's order at a limit: the one for all, or its own, with the way back to the one for all. */
+function ProjectOrder({
+  project: { id },
+  values,
+  saveChanged,
+  order,
+  theme,
+}: Pick<Shared, "values" | "saveChanged" | "theme"> & { project: { id: string }; order(): void }) {
+  const { own } = accountOrder(values, id);
+  if (!orderOffered(values, own)) return null;
+  return own ? (
+    <RowMore
+      actions={[
+        { label: CHANGE_ORDER, onPress: order },
+        { label: USE_ORDER_FOR_ALL, onPress: () => void saveChanged((v) => setProjectAccount(v, id, null)) },
+      ]}
+      theme={theme}
+    />
+  ) : (
+    <RowMore
+      notes={["At a limit it goes on in the order for all projects"]}
+      actions={[{ label: SET_OWN_ORDER, onPress: order }]}
+      theme={theme}
+    />
   );
 }
 
@@ -701,9 +795,18 @@ function ProjectAccount({
 const AUTO_SWITCH = "Switch to another account on its own";
 
 /** What happens at an account's limit: one switch, then who waits for an account with room and who was moved. */
-function AtTheLimit({ values, save, theme, status, now }: Shared & { status: ClaudeStatus | null; now: number }) {
+function AtTheLimit({
+  values,
+  save,
+  saveChanged,
+  theme,
+  status,
+  now,
+}: Shared & { status: ClaudeStatus | null; now: number }) {
   const waiting = status?.waiting ?? [];
   const recent = lastSwitches(status);
+  const order = orderRow(values);
+  const [ordering, setOrdering] = useState(false);
   return (
     <InfoSection title="At the limit" info={AT_THE_LIMIT_INFO} lines="paseo" theme={theme}>
       <List
@@ -718,10 +821,29 @@ function AtTheLimit({ values, save, theme, status, now }: Shared & { status: Cla
               onChange: (autoSwitch) => void save((v) => ({ ...v, autoSwitch })),
             },
           },
+          ...(order === null
+            ? []
+            : [
+                {
+                  key: "order",
+                  title: order.title,
+                  line: { text: order.line },
+                  action: { label: order.button, onPress: () => setOrdering(true) },
+                } satisfies ListRow,
+              ]),
         ]}
         lines="paseo"
         theme={theme}
       />
+      {ordering ? (
+        <OrderDialog
+          project={null}
+          values={values}
+          saveChanged={saveChanged}
+          close={() => setOrdering(false)}
+          theme={theme}
+        />
+      ) : null}
       {waiting.length === 0 ? null : (
         <SettingsCard>
           <Prose

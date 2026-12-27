@@ -133,17 +133,30 @@ export function windowLabel(key: string): { label: string; short: string } {
   return scope ? { label: `${label} (${scope})`, short: `${short} ${scope}` } : { label, short };
 }
 
-/** How often one agent is moved at most (`SWITCH_COOLDOWN_MS`), for the tab's text on moving agents. */
-export const MOVED_AT_MOST = `Each agent is moved at most once in ${SWITCH_COOLDOWN_MS / MINUTE} minutes.`;
+/** When an agent is moved back to an account at the earliest (`SWITCH_COOLDOWN_MS`), for the tab's text on moving agents. */
+export const NOT_MOVED_BACK = `An agent moved off an account isn't moved back to it for ${SWITCH_COOLDOWN_MS / MINUTE} minutes.`;
 
 /** What an agent left waiting at the limit does, for the notification and the tab alike. */
 export const GOES_ON_BY_ITSELF = "goes on by itself once an account has room.";
 
+/** What brings an agent to an account with room, with automatic switching off (`notifications.hint`). */
+const HINT_WAYS = {
+  choose: "choose it under Settings, Claude accounts",
+  /** Its project was moved off that account and stays where it is until someone puts it back. */
+  back: "go back to it under Settings, Claude accounts",
+  /** Its next open gives it its project's account: it alone was moved off that, or its project moved without it. */
+  reopen: "close this agent and open it again",
+  /** A move from before there were orders outlives another choice, until the agent closes. */
+  "choose and reopen": "choose it under Settings, Claude accounts, then close this agent and open it again",
+} as const;
+export type HintWay = keyof typeof HINT_WAYS;
+
 /** Notifications, made on the daemon: they say how long, not at what time (see `inTime`). */
 export const notifications = {
-  switched: (from: string, to: string, until: number, now: number) => ({
+  /** `stays`: its project was moved with it, and stays there. */
+  switched: (from: string, to: string, until: number, now: number, stays: boolean) => ({
     title: `Agent moved to Claude account ${to}`,
-    body: `${from} is at its limit, free again ${inTime(until - now)}. The agent goes on with ${to}.`,
+    body: `${from} is at its limit, free again ${inTime(until - now)}. The agent goes on with ${to}${stays ? ", and its project stays on it" : ""}.`,
   }),
   moveFailed: (from: string, to: string) => ({
     title: `Agent couldn't go on with Claude account ${to}`,
@@ -155,12 +168,10 @@ export const notifications = {
       ? `${from} is at its limit. ${firstFree.name} is free first, ${inTime(firstFree.at - now)}. The agent ${GOES_ON_BY_ITSELF}`
       : `${from} is at its limit, and no other account can be chosen. The agent ${GOES_ON_BY_ITSELF}`,
   }),
-  /** `moved`: the agent was moved to `from`, a move another account chosen in the settings does not end. */
-  hint: (from: string, until: number, other: string | null, now: number, moved: boolean) => ({
+  /** `other`: an account with room, and what brings the agent there (`HintWay`). */
+  hint: (from: string, until: number, other: { name: string; way: HintWay } | null, now: number) => ({
     title: `Claude account ${from} is at its limit`,
-    body: other
-      ? `Free again ${inTime(until - now)}. ${other} has room: choose it under Settings, Claude accounts${moved ? ", then close this agent and open it again" : ""}.`
-      : `Free again ${inTime(until - now)}. No other account has room right now.`,
+    body: `Free again ${inTime(until - now)}. ${other ? `${other.name} has room: ${HINT_WAYS[other.way]}.` : "No other account has room right now."}`,
   }),
   resumed: (account: string) => ({
     title: `Agent goes on with Claude account ${account}`,
