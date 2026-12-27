@@ -39,6 +39,7 @@ import { useConnectionTest } from "./connection-test";
 import {
   asksToConnect,
   hostOf,
+  listFor,
   NOT_READ,
   statusRow,
   testFailed,
@@ -361,7 +362,7 @@ function Connected(tab: Tab) {
   const { values, current, edits, changed, discard, saving, lock, update, write, hostId, theme } = tab;
   const toast = useToast();
   const queryClient = useQueryClient();
-  const catalog = useCatalog();
+  const catalog = useCatalog(values);
   const again = useReadAgain(STATUS_KEYS);
   const test = useConnectionTest();
   // A test reads the credentials and asks the proxy too, so what the tab says of both is read again after one.
@@ -454,7 +455,8 @@ function Connected(tab: Tab) {
       },
       part: opens,
     });
-  const cat = catalog.data;
+  // A list read with other settings than those saved counts as none, as in the status row above.
+  const cat = listFor(catalog.data, values);
   const problems = draftProblems(current);
   const rows = [
     row(
@@ -465,7 +467,9 @@ function Connected(tab: Tab) {
         {typed("projectId")}
         {typed("proxyUrl")}
         <Facts
-          facts={[{ label: "Host ID", value: `${cat?.hostId ?? "…"}, in each session's metadata in Infisical` }]}
+          facts={[
+            { label: "Host ID", value: `${catalog.data?.hostId ?? "…"}, in each session's metadata in Infisical` },
+          ]}
           theme={theme}
         />
       </Opened>,

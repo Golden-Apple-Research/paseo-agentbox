@@ -28,6 +28,7 @@ import {
 } from "../client/connection-state";
 import { applyDraft, toDraft } from "../client/draft";
 import { CONNECTION_TEST_KEY } from "../client/keys";
+import { askAgainMs, listNow } from "../client/service-list";
 import { DEFAULT_SETTINGS, testedSettings, type Settings } from "../shared/settings";
 import {
   CONNECT_FIELDS,
@@ -161,6 +162,7 @@ const anyCatalog: fc.Arbitrary<CatalogResult | undefined> = fc.option(
     failure: fc.option(anyFailure),
     waiting: fc.boolean(),
     configProblems: fc.array(fc.constantFrom("Set the Infisical URL"), { maxLength: 1 }),
+    readWith: fc.constantFrom(undefined, testedSettings(SET_UP), { projectId: "another-project" }),
     hostId: fc.constant("host-a"),
   }) as fc.Arbitrary<CatalogResult>,
   { nil: undefined },
@@ -206,7 +208,7 @@ test("one state of the Agent Vault connection: for any settings, service list an
           head.tone === "success" ? "Connected" : head.tone === "muted" ? "Checking the connection" : "Not connected",
         );
         if (head.tone === "danger") assert.equal(status.line, head.hint);
-        if (last !== null && !last.ok && cat !== undefined && failed === null) assert.equal(status.tone, "danger");
+        if (last !== null && !last.ok && failed === null) assert.equal(status.tone, "danger");
         // One short thought, its button in reach unless something runs or, for a test, a typed value waits to be saved.
         assert.ok(status.line.length <= 80 && !/[.!]$/.test(status.line), status.line);
         const waits = now.testing || now.reading || (now.unsaved && status.button.label === "Test");
@@ -216,6 +218,71 @@ test("one state of the Agent Vault connection: for any settings, service list an
     ),
     propertyOptions({ seed: 20261221, numRuns: 1000 }),
   );
+});
+
+test("L25: after a save in another app, a service list the plugin read with the settings before says neither Connected nor which address failed: the connection is Checking, and the list is asked for until it was read with those saved now", () => {
+  const readWith = testedSettings(SET_UP);
+  const connected: CatalogResult = { ...CONNECTED, readWith };
+  const refused: CatalogResult = {
+    ...connected,
+    fetchedAt: null,
+    error: "connect ECONNREFUSED",
+    failure: { kind: "unreachable", status: null },
+  };
+  const nothingSetUp: CatalogResult = {
+    ...CONNECTED,
+    fetchedAt: null,
+    configProblems: ["Set the proxy URL"],
+    readWith: testedSettings({ ...SET_UP, proxyUrl: "" }),
+  };
+  const moved: Settings = { ...SET_UP, infisicalUrl: "https://infisical.example.com" };
+  const gitWrong: CatalogResult = { ...connected, configProblems: ["x: Use https://"] };
+  for (const [name, cat, saved] of [
+    ["connected before, another address saved since", connected, moved],
+    ["no answer at the address before, a right one saved since", refused, moved],
+    ["not set up before, set up since", nothingSetUp, SET_UP],
+    ["an address for Git was wrong and is right since", gitWrong, SET_UP],
+  ] as const) {
+    assert.equal(connectionState(cat, null, null, saved).pill, "Checking", name);
+    assert.equal(row(cat, null, null, saved).title, "Checking the connection", name);
+    assert.equal(typeof askAgainMs(cat, saved), "number", name);
+    // A screen that shows or offers services has none to go by yet, so it takes none as gone and names no lack.
+    assert.deepEqual(listNow({ state: "read", value: cat }, saved), { state: "reading" }, name);
+    // A test of the settings saved now says how they do, whatever the old list says.
+    const now = connectionState(cat, null, { ...PROXY_404, ranWith: testedSettings(saved) }, saved);
+    assert.equal(now.pill, "Not working", name);
+  }
+  // Read with the settings saved now, also when others than the connection's changed; or by a plugin that does not say
+  // with which, or by a newer one that names a setting this app doesn't know.
+  const newer: CatalogResult = { ...connected, readWith: { ...readWith, settingOfLater: "x" } };
+  for (const [cat, saved] of [
+    [connected, SET_UP],
+    [connected, { ...SET_UP, sessionTtlHours: 5 }],
+    [CONNECTED, moved],
+    [newer, SET_UP],
+  ] as const) {
+    assert.equal(connectionState(cat, null, null, saved).label, "Connected");
+    assert.equal(askAgainMs(cat, saved), false);
+    assert.deepEqual(listNow({ state: "read", value: cat }, saved), { state: "read", value: cat });
+  }
+  for (const cat of [{ state: "reading" }, { state: "failed" }] as const) assert.deepEqual(listNow(cat, moved), cat);
+  // Something is missing in what is saved now: the tab asks for it whatever the list says. The list from before counts as
+  // none there too, until the plugin's own says that something is missing.
+  const noProxy: Settings = { ...SET_UP, proxyUrl: "" };
+  const wrongGit: Settings = { ...SET_UP, gitUrls: ["ftp://git.example/"] };
+  for (const [before, saved, since] of [
+    [connected, noProxy, nothingSetUp],
+    [connected, wrongGit, gitWrong],
+  ] as const) {
+    assert.equal(connectionState(before, null, null, saved).label, "Not set up yet");
+    assert.equal(typeof askAgainMs(before, saved), "number");
+    assert.deepEqual(listNow({ state: "read", value: before }, saved), { state: "reading" });
+    assert.equal(askAgainMs(since, saved), false);
+    assert.deepEqual(listNow({ state: "read", value: since }, saved), { state: "read", value: since });
+  }
+  // A screen that has not read the saved settings goes by the list's own word.
+  assert.equal(connectionState(connected, null, null, null).label, "Connected");
+  assert.equal(askAgainMs(connected, null), false);
 });
 
 /** The service list as read when Infisical failed: the raw message and its kind. */
