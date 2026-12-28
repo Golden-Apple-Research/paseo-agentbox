@@ -703,7 +703,8 @@ box's own from its record `boxes/<name>/box.json`, one of `PREVIEW_PORTS` or, fr
 else the lowest of `PREVIEW_PORTS` whose place in its range, its slot, no record's port has in its own range; a record whose port lies
 outside both ranges counts as none; a box that ran once keeps its port also while another program holds it), the home
 `boxes/<name>/home`, the Git identity (only `user.name` and `user.email` from `git config --global --get`, quoted and
-escaped, into the new home's `.gitconfig`; a missing one gets no entry and a log line), exactly
+escaped, into the new home's `.gitconfig`, written beside it and renamed; a missing one gets no entry and a log line; a home an earlier
+creation left before its identity was in it, empty and of a box that never ran, gets it now, any other keeps what it has), exactly
 `unshare chown -R -P -h 1001:1001 -- <paths>` for the home and the project folder each only while it is the daemon
 user's (so a creation that failed before is made up for), then exactly `run --detach --name=paseo-agentbox-<name> --label=paseo-agentbox.box=<name>
 --label=paseo-agentbox.run=<UUID> --label=paseo-agentbox.preview-port=<port>` (the UUID the creation's own, B27; when an
@@ -806,7 +807,8 @@ adds the error's code, never a file's name), with nothing left of it, the old ho
 as B30 says; the plugin's stop waits at most half a second for that clean-up, and what it or an end of the daemon left goes
 with the next try. After a copy of the neutral box's home that failed no upkeep tick tries again, only a start without a project, *Set Up Again* or a
 new start of the plugin. The old home stays; a log line names the box taken over.
-Then every history link of the daemon user into the old home points to the same place in the new one. *Delete Box* with data
+Then every history link of the daemon user into the old home points to the same place in the new one, each renamed over
+the old in one step; after a cut before that the next start in the project does it, several at once together. *Delete Box* with data
 removes the old home, first of all renamed to `home-removed` in one step, before the box's own home goes, so one cut off
 leaves nothing to take over, and the links into it too. A *Create Box* that wrote a new record and could not make the
 home removes that record, so the next one takes no old home of an unknown project for this project's.
@@ -875,6 +877,8 @@ there, as above); *Set Up Again* runs it from the own image its build made.
   folder for a worktree's link" (`test/built-in-boxes.test.ts`)
 - "B29: the plugin's data folder and host id lie in Paseo's home as Paseo resolves it: PASEO_HOME with ~ or empty"
   (`test/paseo-worktrees.test.ts`)
+- "B29 box mode: Create Box of a box that ran puts no Git identity into a home its user emptied" (also outside box mode)
+  (`test/box-cut-off.test.ts`)
 - "B29: Delete Box without data removes only the container; Create Box again keeps the home and the port"
   (`test/built-in-boxes.test.ts`)
 - "B29: Create Box for another project of the same folder name never takes the home a deleted box kept: it fails as
@@ -988,6 +992,11 @@ there, as above); *Set Up Again* runs it from the own image its build made.
   (`test/built-in-boxes.test.ts`)
 - "B29 box mode: Delete Box with data removes the home itself, never through a link, and runs no unshare"
   (`test/built-in-boxes.test.ts`)
+- "B166 box mode: Set Up Again that takes over the home from outside box mode, cut off after any of its steps, leaves no
+  moment without a history link, and the next start leads each to the home of the box" (also *Create Box*),
+  "B166 box mode: Set Up Again that takes over the home from outside box mode, cut off after any of its steps, and then
+  several starts at once, lead each history link to the home of the box and never log that one stays" (also *Create
+  Box*) (`test/box-cut-off.test.ts`)
 - "B166 box mode: Set Up Again of a box made outside box mode takes a copy of its old home over once the box has
   stopped, with its port, project and history links, and a second one copies nothing", "B166 box mode: Create Box
   after Delete Box without data takes a copy of the old home over, and after Delete Box with data begins empty", "B166
@@ -1291,10 +1300,14 @@ identity. What is left there goes with the plugin's next start or the next delet
 second; one under way for another project is refused as `otherProject`, another job on the box as `busy`. A `new` with a project for the name `none` is refused (`invalid`).
 The neutral box `none` is made only for a start without a project, never from the tab's *Create Box*: no project folder
 mounted, the box home its working folder (`--workdir=/home/node`), the home given to the box's user, no rights step
-and no history link; its record keeps the project as null. *Set Up Again* makes it the same way.
+and no history link; its record keeps the project as null. *Set Up Again* makes it the same way. With a container but no
+record (its data went aside with `PASEO_HOME`, BM39) *Set Up Again* refuses, until a start without a project, which fails at
+the container's name, has written the record.
 
 **Test:**
 
+- "B33 box mode: a shared box whose record and home are gone, but not its container, is set up again once a start
+  without a project came, as setup.sh off says" (also outside box mode) (`test/box-cut-off.test.ts`)
 - "B33: a start without a project makes the neutral box: no project folder, its home the working folder, no rights step
   and no history link; Set Up Again keeps it so", "B33: the tab's Create Box never makes the neutral box without a
   project", "B33: a creation marks the box with the daemon's pid and start time while it runs and leaves `missing` when

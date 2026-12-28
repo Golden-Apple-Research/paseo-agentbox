@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -16,9 +17,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { BOXES_FOLDER, DATA_FOLDER, RECORD_FILE } from "../shared/box-record";
-import { changing, contents, cuts, host, keptCopies, setupToCut } from "./box-mode-cut";
+import { dirname, join, relative } from "node:path";
+import { BOXES_FOLDER, CREATING_FILE, DATA_FOLDER, NO_BOX, RECORD_FILE } from "../shared/box-record";
+import { changing, contents, cuts, host, keptCopies, pathsIn, setupToCut } from "./box-mode-cut";
 import { PATCHED_FILES } from "./box-mode-install";
 import {
   cliFolder,
@@ -38,7 +39,7 @@ const [OLD_BOX, LEFT_BOX] = ["a".repeat(64), "b".repeat(64)];
 const boxesFile = (m: Machine) => join(m.dir, "boxes-there");
 const oldUnitLink = (m: Machine) => join(unitsDir(m), OLD_UNIT);
 
-function record(home: string, box: string, project: string): void {
+function record(home: string, box: string, project: string | null): void {
   const folder = join(home, DATA_FOLDER, BOXES_FOLDER, box);
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, RECORD_FILE), JSON.stringify({ port: 47100, project, worktrees: null }));
@@ -242,6 +243,81 @@ test("setup B264: on killed at a step leaves what was kept of that moment", () =
     assert.notEqual(killed.status, 0, wanted.call);
     cut.at(null);
     assert.deepEqual(filesOf(m, m.user), filesOf(m, wanted.folder), wanted.call);
+  }
+});
+
+test("setup B271: a box the old daemon made after on was cut off stays with its home when off runs, which removes only a box whose home lies in the box homes' folder, and names one whose home went aside with PASEO_HOME", () => {
+  const { m, cut, left } = shared();
+  const state = join(libDir(m), "state");
+  const seen = new Set<string>();
+  const met = { kept: 0, aside: 0 };
+  for (const cutOff of left) {
+    const at = `${cutOff.point}: ${cutOff.call}`;
+    // From the list of the boxes on: before it `off` looks at none.
+    if (!existsSync(join(cutOff.folder, relative(m.user, state), "boxes"))) continue;
+    const same = JSON.stringify([filesOf(m, cutOff.folder), cutOff.boxes]);
+    if (seen.has(same)) continue;
+    seen.add(same);
+    cut.restore(cutOff);
+    record(m.paseoHome, "mine", join(m.projects, "mine"));
+    const home = join(m.paseoHome, DATA_FOLDER, BOXES_FOLDER, "mine", "home");
+    mkdirSync(home);
+    writeFileSync(join(home, "chat"), "a chat since\n");
+    // The shared box, which a start without a project made.
+    record(m.paseoHome, NO_BOX, null);
+    const sharedHome = join(m.paseoHome, DATA_FOLDER, BOXES_FOLDER, NO_BOX, "home");
+    mkdirSync(sharedHome, { recursive: true });
+    const [mine, boxModes, sharedBox] = ["c".repeat(64), "d".repeat(64), "e".repeat(64)];
+    appendFileSync(
+      boxesFile(m),
+      `${mine} paseo-agentbox-mine ${home}\n${boxModes} paseo-agentbox-other ${m.boxHomes}/other\n${sharedBox} paseo-agentbox-${NO_BOX} ${sharedHome}\n`,
+    );
+    const copied = existsSync(join(state, "home"));
+    const off = setup(m, ["off"]);
+    assert.equal(off.status, 0, `${at}: ${off.stderr}`);
+    const there = readFileSync(boxesFile(m), "utf8");
+    assert.ok(there.includes(mine), `${at}: the box made since stays`);
+    assert.ok(there.includes(sharedBox), `${at}: the shared box made since stays`);
+    assert.ok(there.includes(OLD_BOX), `${at}: the box from before stays`);
+    assert.ok(!there.includes(boxModes), `${at}: the box of box mode goes`);
+    // PASEO_HOME comes back as `on` copied it: what was written there since lies in the folder aside.
+    const names = off.stdout.includes("these boxes stay, but their homes went aside with PASEO_HOME: mine none. ");
+    assert.equal(names, copied, `${at}: ${off.stdout}`);
+    // The tab offers neither Delete Box nor Create Box for the shared one.
+    assert.equal(off.stdout.includes("for the shared box none choose Set Up Again"), copied, `${at}: ${off.stdout}`);
+    if (copied) met.aside++;
+    else {
+      met.kept++;
+      assert.equal(readFileSync(join(home, "chat"), "utf8"), "a chat since\n", at);
+      assert.ok(!existsSync(join(dirname(home), CREATING_FILE)), `${at}: not marked missing`);
+    }
+  }
+  for (const [way, times] of Object.entries(met)) assert.ok(times > 0, way);
+});
+
+test("setup B271: the files on tells one mount from two by are gone after the next on, also those of one cut off, and nothing else goes with them", () => {
+  // Before the link is made, then with it, before and after the look at it.
+  for (const point of ["1 before", "1 after", "2 before"]) {
+    const m = host(false);
+    const probes = () => pathsIn(m.user, "-name", "box-mode-probe-*");
+    let first = libDir(m);
+    while (!existsSync(first)) first = dirname(first);
+    // What bears such a name, but is not what setup leaves: a file that holds something, a longer name, a link, a folder.
+    for (const folder of [first, dirname(m.paseoHome)]) {
+      writeFileSync(join(folder, "box-mode-probe-abc123"), "mine\n");
+      writeFileSync(join(folder, "box-mode-probe-abc1234"), "");
+      symlinkSync("nowhere", join(folder, "box-mode-probe-abc124"));
+      mkdirSync(join(folder, "box-mode-probe-abc125"));
+    }
+    const before = probes();
+    const cut = cuts(m, { ln: "*/box-mode-probe-*", rm: "*/box-mode-probe-*" });
+    cut.at(point);
+    assert.notEqual(setupToCut(m, onArgs(m)).status, 0, `${point}: cut off`);
+    cut.at(null);
+    assert.ok(probes().length > before.length, `${point}: leaves a file`);
+    const on = setup(m, onArgs(m));
+    assert.equal(on.status, 0, `${point}: ${on.stderr}`);
+    assert.deepEqual(probes(), before, point);
   }
 });
 

@@ -248,7 +248,10 @@ STAT
     podman ps -a --no-trunc --filter label=paseo-agentbox.box --format '{{.ID}} {{.Names}}'
   }
 
-  REMOVE_FAILED="Box mode setup: could not remove every box made in box mode; it keeps its name, so where a box of that name cannot be made, delete it on the Boxes tab without its chats, then choose Create Box; for the shared box none choose Set Up Again."
+  # The way out of a container that keeps its box's name. The tab neither deletes nor creates the shared box, and Set Up
+  # Again needs its record, which a start writes also when it then meets the container.
+  FREE_NAME="on the Boxes tab without its chats, then choose Create Box; for the shared box none choose Set Up Again, and where that fails, start an agent without a project once and choose it again."
+  REMOVE_FAILED="Box mode setup: could not remove every box made in box mode; it keeps its name, so where a box of that name cannot be made, delete it $FREE_NAME"
 
   # Removes the containers of the ids $1; the box homes stay.
   remove_boxes() {
@@ -256,14 +259,33 @@ STAT
     [ -z "$1" ] || podman rm --force -- $1 >/dev/null
   }
 
-  # Removes every box that was not there when `on` listed them ($listed): box mode made it. By the id, not the name: a box
-  # deleted and made anew in box mode is a box of box mode.
+  # Removes every box box mode made, by what its container shows: the folder it mounts as its home (BOX_HOME in
+  # server/podman-boxes.ts) lies in the box homes' folder. Not by $listed: the old daemon, started by hand after an `on`
+  # cut off, makes boxes too, with their homes in PASEO_HOME. One of those whose home went aside with it is named.
   remove_new_boxes() {
+    box_homes=$(awk 'last == "--box-homes" { found = $0 } { last = $0 } END { print found }' "$state/args") &&
+      [ -n "$box_homes" ] || return 1
     there=$(all_boxes) || return 1
-    made=$(printf '%s\n' "$there" | awk -v listed="$listed" '
-      BEGIN { while ((got = (getline line < listed)) > 0) { split(line, part, " "); old[part[1]] = 1 } if (got < 0) exit 1 }
-      NF && !($1 in old) { print $1 }') || return 1
-    remove_boxes "$made"
+    made=
+    lost=
+    untold=0
+    while read -r id name; do
+      [ -n "$id" ] || continue
+      box_home=$(podman container inspect \
+        --format '{{range .Mounts}}{{if eq .Destination "/home/node"}}{{.Source}}{{end}}{{end}}' "$id" </dev/null) || {
+        untold=1
+        continue
+      }
+      case "$box_home" in
+        "$box_homes"/*) made="$made $id" ;;
+        "$home"/*) [ -d "$box_home" ] || lost="$lost ${name#paseo-agentbox-}" ;;
+      esac
+    done <<BOXES
+$there
+BOXES
+    [ -z "$lost" ] ||
+      tell "Box mode setup: these boxes stay, but their homes went aside with PASEO_HOME:$lost. Delete each $FREE_NAME"
+    remove_boxes "${made# }" && [ "$untold" = 0 ]
   }
 
   # Without that list (box mode set up by an older version, or its `off` ran): removes every box recorded only in a
@@ -273,7 +295,7 @@ STAT
     told=$(printf '%s\n' "$there" | box_records left "$home" "$handed") || return 1
     kept=$(printf '%s\n' "$told" | sed -n 's/^keep //p' | tr '\n' ' ')
     [ -z "$kept" ] ||
-      tell "Box mode setup: these boxes stay, as setup cannot tell that box mode made them: ${kept% }. Where one cannot be used, delete it on the Boxes tab without its chats, then choose Create Box; for the shared box none choose Set Up Again."
+      tell "Box mode setup: these boxes stay, as setup cannot tell that box mode made them: ${kept% }. Where one cannot be used, delete it $FREE_NAME"
     remove_boxes "$(printf '%s\n' "$told" | sed -n 's/^remove //p')"
   }
 
@@ -301,8 +323,16 @@ STAT
     rm -f -- "$probe"
   }
 
+  # Removes what a setup cut off in `linked_folders` left in the folder $1: empty files of yours with the names given there.
+  drop_probes() {
+    find "$1/" -mindepth 1 -maxdepth 1 -type f -size 0 -user "$(id -u)" \
+      \( -name 'box-mode-probe-??????' -o -name 'box-mode-probe-??????-link' \) -delete 2>/dev/null || :
+  }
+
   # Whether the folders $1 and $2 are one mount, as `one_mount` tells it, before there is a $state.
   linked_folders() {
+    drop_probes "$1"
+    drop_probes "$2"
     from=$(mktemp -- "$1/box-mode-probe-XXXXXX" 2>/dev/null) || return 1
     # Another name, as $1 and $2 may be the same folder.
     probe=$2/${from##*/}-link
@@ -1192,7 +1222,7 @@ $2
 
   step="list the boxes there are"
   all_boxes >"$listed.new"
-  # On the disk before it has its name: to `off` an empty list says that box mode made every box there is.
+  # On the disk before it has its name: an empty list would have every box PASEO_HOME records marked missing.
   sync -f "$state"
   mv -- "$listed.new" "$listed"
 

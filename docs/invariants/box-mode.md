@@ -1191,9 +1191,11 @@ variables in box mode, also one the plugin refuses, and outside box mode none of
 
 ### BM39
 
-`setup.sh off` leaves no box of box mode, and no box home goes to another project. `on` lists the ids of all built-in
+`setup.sh off` leaves no box of box mode, and no box home goes to another project. `on` lists all built-in
 boxes, also stopped ones, before box mode starts (a list that fails ends `on`); `off`, also the way back of an `on` that
-fails, removes every built-in box whose id is not listed, before the old daemon starts. Without that list (box mode of
+fails and got as far as that list, removes every built-in box whose container mounts a folder in the box homes' folder as
+its home, and no other, before the old daemon starts. So a box the old daemon made after an `on` was cut off stays; where its home went aside with
+`PASEO_HOME` (BM42), `off` names it. Without that list (box mode of
 an older version) `off`, and the next `on` after an older `off`, removes only a box whose record stands in a folder `off`
 moved aside and not in `PASEO_HOME`, or there marked missing (a creation its name refused); every other stays and is
 named. A removal that fails is one sentence. No home is removed. After both, each box `PASEO_HOME` records without a
@@ -1205,10 +1207,10 @@ plugin's own form in `shared/box-record.ts`), and nothing in a box home is read 
 
 **Test:**
 
-- "setup B168: off removes every box made since on, by its id, the neutral one and one made anew too; the boxes from
+- "setup B168: off removes every box made in box mode, by the home it mounts, the neutral one and one made anew too; the boxes from
   before stay", "setup B168: an on that fails after box mode started removes the boxes made meanwhile; one that cannot
-  list the boxes puts everything back", "setup B168: a box that cannot be removed keeps off from nothing, and off says
-  what to do", "setup B168: without the list off removes only the boxes recorded in the folder aside alone; one recorded
+  list the boxes puts everything back", "setup B168: a box that cannot be removed, or of which Podman does not say what
+  it mounts, keeps off from nothing, and off says what to do", "setup B168: without the list off removes only the boxes recorded in the folder aside alone; one recorded
   in both, in none or unreadably stays and is named", "setup B168: on after the off of an older version, which left the
   boxes, removes them, and names each box home as no project's, with the way out", "setup B168: on gives a box home an earlier box mode left to no project: not to the one it was made for, nor to one a
   box outside box mode has, nor by a record in the home; off puts PASEO_HOME back as it was", "setup B168: a box from before box mode made anew in it is marked missing after off and
@@ -1217,6 +1219,9 @@ plugin's own form in `shared/box-record.ts`), and nothing in a box home is read 
   `test/box-mode-setup.test.ts`
 - "box mode setup B168: off and on in turn with a real Podman: off removes box mode's boxes and no other, the neutral box
   starts again on its home and a project's on its old home or an empty one, as Create Box is told, also after the off of an older version" in `test/box-mode/setup.test.ts`
+- "setup B271: a box the old daemon made after on was cut off stays with its home when off runs, which removes only a box
+  whose home lies in the box homes' folder, and names one whose home went aside with PASEO_HOME" in
+  `test/box-mode-on-cut.test.ts`
 
 ### BM40
 
@@ -1288,6 +1293,8 @@ left in `LIB/box-mode` goes before `on` writes its state, and `on` refuses to ru
 it was or patched at any moment, so `off` tells by the sums a Paseo installed or updated since, also after a cut in the
 patch: one that is not patched keeps its files, and with one patched for box mode `off` refuses and says so. While the
 network guard is on, `off` keeps its script in `LIB`, or puts it back before it removes `LIB/state`.
+A file `on` tells one mount from two by, left by a cut in its checks, goes with the next `on` in the same folders: only an
+empty file of yours with the name `on` gives it.
 *Rest window:* at its end `off` renames `LIB/state` away and removes it with box mode's files; cut off there, everything
 is back, and files of box mode may stay in `LIB`, which the next `on` removes. `on` cut off while it replaces
 `LIB/box-mode` leaves the network guard without its script until `on` or `off` runs again. A real power cut is not tested, only the order of the calls.
@@ -1313,7 +1320,9 @@ offers, ends without a `PASEO_HOME`.
   it was, with no chat, setting or box from before lost", "setup B264: on killed at a step leaves what was kept of that
   moment", "setup B264: box mode's files an off cut off at its end left never stand for those of an on cut off after it:
   the off it names runs", "setup B264: the network guard's script on cut off had removed is back before off forgets box
-  mode", "setup B264: a Paseo installed by hand after on was cut off in the patch keeps its files when off runs" in
+  mode", "setup B264: a Paseo installed by hand after on was cut off in the patch keeps its files when off runs", "setup
+  B271: the files on tells one mount from two by are gone after the next on, also those of one cut off, and nothing else
+  goes with them" in
   `test/box-mode-on-cut.test.ts`
 - "setup: after an off that was cut off, on and update name the way out, and off ends it" in
   `test/box-mode-way-back.test.ts`

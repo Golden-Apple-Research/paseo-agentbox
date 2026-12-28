@@ -21,7 +21,7 @@ import { Lifetime } from "../server/lifetime";
 import { holderOf, holds } from "../server/lock-reader.mjs";
 import { outside } from "../server/log-text";
 import { asideName, BOX_HOME, containerName } from "../server/podman-boxes";
-import { OTHER_PROJECTS_DATA, PODMAN_STEP_REFUSED, type BoxJob } from "../shared/box-actions";
+import { NO_BOX, OTHER_PROJECTS_DATA, PODMAN_STEP_REFUSED, type BoxJob } from "../shared/box-actions";
 import type { BoxUpdateInput } from "../shared/box-updates";
 import { agreeToBuilds, NO_UNIT, nodeFolder, podmanFolder } from "./box-fixtures";
 import { profileOf, until } from "./harness";
@@ -286,7 +286,7 @@ function world() {
     const act = async (request: Record<string, unknown>): Promise<BoxJob> => {
       assert.deepEqual(boxes.act({ name: BOX, ...request }, list), { ok: true });
       await quiet();
-      const job = (await boxes.answer()).jobs.find(({ name }) => name === BOX);
+      const job = (await boxes.answer()).jobs.find(({ name }) => name === (request.name ?? BOX));
       assert.ok(job);
       return job;
     };
@@ -360,6 +360,10 @@ function chat(home: string): void {
   fs.writeFileSync(chatIn(home), "the chat\n");
 }
 
+/** The Git identity the plugin gives a new home, and one a box's user set. */
+const DAEMON_IDENTITY = '[user]\n\tname = "Ada Example"\n\temail = "ada@example.com"\n';
+const OWN_IDENTITY = '[user]\n\tname = "Grace Example"\n';
+
 /** What the box of the project `id` is once it is usable: one container, `state`; the home it mounts. */
 function theBox(w: World, state: string, id = OWN): string {
   const containers = w.containers();
@@ -388,6 +392,8 @@ interface Scenario {
   /** Whether the action is *Create Box*, and what it then answers about a home without a record. */
   creates?: true;
   home?: "takeOver" | "setAside";
+  /** The Git identity in the box's home, without it the daemon user's; null: none, as the home came without one. */
+  identity?: string | null;
   /** The calls of Podman the action has to come to, or it is not the one meant. */
   podman: string[];
 }
@@ -402,6 +408,14 @@ const made =
     if (exited) assert.equal((await p.act({ action: "stop" })).state, "done");
     p.end();
   };
+
+/** The box deleted, its home and record kept. */
+const deleted = (boxMode: boolean) => async (w: World) => {
+  await made(boxMode)(w);
+  const p = w.start(boxMode);
+  assert.equal((await p.act({ action: "rm" })).state, "done");
+  p.end();
+};
 
 const newBox = (p: Plugin) => p.create(OWN);
 const updateAll = async (p: Plugin) => {
@@ -426,14 +440,13 @@ const SCENARIOS: Scenario[] = [false, true].flatMap((boxMode): Scenario[] => {
       boxMode,
       name: "Create Box of a box deleted without its data",
       before: async (w) => {
-        await made(boxMode)(w);
-        const p = w.start(boxMode);
-        assert.equal((await p.act({ action: "rm" })).state, "done");
-        p.end();
+        await deleted(boxMode)(w);
+        fs.writeFileSync(join(w.boxHome(boxMode), ".gitconfig"), OWN_IDENTITY);
       },
       action: newBox,
       creates: true,
       chats: "stay",
+      identity: OWN_IDENTITY,
       state: "running",
       podman: ["run"],
     },
@@ -475,16 +488,44 @@ const SCENARIOS: Scenario[] = [false, true].flatMap((boxMode): Scenario[] => {
     },
   ];
 });
-/** The home the box had outside box mode is in its state folder, and its container mounts it. */
-SCENARIOS.push({
-  name: "Set Up Again that takes over the home from outside box mode",
-  boxMode: true,
-  before: made(false),
-  action: (p) => p.act({ action: "renew" }),
-  chats: "stay",
-  state: "running",
-  podman: ["stop", "rename", "run", "rm"],
-});
+/** The history links of the box's project folder and of a worktree in the daemon user's Claude projects folder in box mode. */
+const historyNames = (w: World) => [transcriptsSlug(w.folder(OWN)), "-a-worktree"];
+const historyOf = (w: World, name: string) => join(w.root, "paseo", ".claude", "projects", name);
+/** Those links into the home the box had outside box mode, which is in its state folder. */
+function linkOldHome(w: World): void {
+  fs.mkdirSync(historyOf(w, ""), { recursive: true });
+  for (const name of historyNames(w))
+    fs.symlinkSync(join(w.boxHome(false), ".claude", "projects", name), historyOf(w, name));
+}
+/** The home the box had outside box mode is taken over: its container mounts it, or it was deleted. */
+const TAKES_OVER: Scenario[] = [
+  {
+    name: "Set Up Again that takes over the home from outside box mode",
+    boxMode: true,
+    before: async (w) => {
+      await made(false)(w);
+      linkOldHome(w);
+    },
+    action: (p) => p.act({ action: "renew" }),
+    chats: "stay",
+    state: "running",
+    podman: ["stop", "rename", "run", "rm"],
+  },
+  {
+    name: "Create Box that takes over the home from outside box mode",
+    boxMode: true,
+    before: async (w) => {
+      await deleted(false)(w);
+      linkOldHome(w);
+    },
+    action: newBox,
+    creates: true,
+    chats: "stay",
+    state: "running",
+    podman: ["run"],
+  },
+];
+SCENARIOS.push(...TAKES_OVER);
 for (const home of ["takeOver", "setAside"] as const)
   SCENARIOS.push({
     name: `Create Box where a home without a record lies, ${home}`,
@@ -494,6 +535,7 @@ for (const home of ["takeOver", "setAside"] as const)
     creates: true,
     home,
     chats: home === "takeOver" ? "stay" : "none",
+    ...(home === "takeOver" ? { identity: null } : {}),
     state: "running",
     podman: ["run"],
   });
@@ -544,8 +586,11 @@ async function cutsOf(w: World, s: Scenario): Promise<Cut[]> {
   return cuts;
 }
 
-/** The chats in the home `home` the box mounts are what the scenario leaves of them. */
-function chatsAfter(w: World, s: Scenario, home: string): void {
+/** The chats and the Git identity in the home `home` the box mounts are what the scenario leaves of them. */
+function homeAfter(s: Scenario, home: string): void {
+  const git = join(home, ".gitconfig");
+  const identity = fs.existsSync(git) ? fs.readFileSync(git, "utf8") : null;
+  assert.equal(identity, s.identity === undefined ? DAEMON_IDENTITY : s.identity, "the Git identity");
   const there = fs.existsSync(chatIn(home));
   if (s.chats === "stay") assert.equal(fs.readFileSync(chatIn(home), "utf8"), "the chat\n", "the chats");
   if (s.chats === "none") assert.ok(!there, "no chats");
@@ -565,7 +610,7 @@ async function oneTry(w: World, s: Scenario, p: Plugin): Promise<void> {
     assert.equal(job.state, "done", `ended ${job.reason}`);
     assert.ok(await p.enters(OWN), "the start is refused");
   }
-  chatsAfter(w, s, theBox(w, "running"));
+  homeAfter(s, theBox(w, "running"));
 }
 
 /**
@@ -597,13 +642,13 @@ const NEXT: Record<string, (w: World, s: Scenario, p: Plugin, cut: Cut) => Promi
     // The user is asked first what becomes of a home no record gives to a project.
     if ((await p.boxes.answer()).homesWithoutRecord.length > 0) await createAgain(s, p);
     assert.ok(await p.enters(OWN), "the start is refused");
-    chatsAfter(w, s, theBox(w, "running"));
+    homeAfter(s, theBox(w, "running"));
   },
   // As Paseo starts its agents again right after its own start.
   "a start that comes before the plugin has ended what was cut off": async (w, s, p) => {
     if ((await p.boxes.answer()).homesWithoutRecord.length > 0) return;
     assert.ok(await p.enters(OWN, p.begin), "the start is refused");
-    chatsAfter(w, s, theBox(w, "running"));
+    homeAfter(s, theBox(w, "running"));
   },
   // Podman does not end with the daemon: what it had begun it ends all the same.
   "Podman's call under way goes on, then a start in the box": async (w, s, p, { under }) => {
@@ -619,7 +664,7 @@ const NEXT: Record<string, (w: World, s: Scenario, p: Plugin, cut: Cut) => Promi
       assert.equal(job.state, "done", `ended ${job.reason}`);
       assert.ok(await p.enters(OWN), "the start is refused");
     }
-    chatsAfter(w, s, theBox(w, "running"));
+    homeAfter(s, theBox(w, "running"));
   },
   "the same again": async (w, s, p) => {
     await p.begin();
@@ -630,7 +675,7 @@ const NEXT: Record<string, (w: World, s: Scenario, p: Plugin, cut: Cut) => Promi
     const job = await s.action(p);
     assert.ok(job === undefined || job.state === "done", `ended ${job?.state}, ${job?.reason}`);
     if (s.state === null) assert.deepEqual(w.containers(), []);
-    else chatsAfter(w, s, theBox(w, s.state));
+    else homeAfter(s, theBox(w, s.state));
   },
   "Set Up Again, or Create Box where there is none": async (w, s, p) => {
     await p.begin();
@@ -639,7 +684,7 @@ const NEXT: Record<string, (w: World, s: Scenario, p: Plugin, cut: Cut) => Promi
     const job = await (listed === undefined ? createAgain(s, p) : p.act({ action: "renew" }));
     assert.equal(job.state, "done", `ended ${job.reason}`);
     const home = theBox(w, listed?.state === "exited" ? "exited" : "running");
-    chatsAfter(w, s, home);
+    homeAfter(s, home);
     // What the cut left undone after the box ran.
     const history = transcriptsSlug(w.folder(OWN));
     const link = join(p.home, ".claude", "projects", history);
@@ -666,7 +711,7 @@ const NEXT: Record<string, (w: World, s: Scenario, p: Plugin, cut: Cut) => Promi
       const job = await p.create(OTHER);
       assert.deepEqual([job.state, job.reason], ["failed", OTHER_PROJECTS_DATA]);
       assert.ok(await p.enters(OWN), "the own project's start is refused");
-      chatsAfter(w, s, theBox(w, "running"));
+      homeAfter(s, theBox(w, "running"));
     } else if (!fs.existsSync(w.boxHome(s.boxMode))) {
       assert.equal((await p.create(OTHER)).state, "done");
       assert.ok(!fs.existsSync(chatIn(theBox(w, "running", OTHER))), "another project gets the chats");
@@ -734,6 +779,98 @@ for (const s of SCENARIOS.filter(({ state, creates }) => state !== null && creat
       }
     assert.deepEqual(failures, [], `${seen.size} second cuts`);
     assert.deepEqual([...reached].sort(), Object.keys(ENDS).sort(), "what was cut a second time");
+  });
+
+for (const s of TAKES_OVER)
+  test(`B166 box mode: ${s.name}, cut off after any of its steps, leaves no moment without a history link, and the next start leads each to the home of the box`, async () => {
+    const w = world();
+    const failures: string[] = [];
+    const history = (home: string) => historyNames(w).map((name) => join(home, ".claude", "projects", name));
+    const links = () => historyNames(w).map((name) => fs.readlinkSync(historyOf(w, name)));
+    for (const cut of await cutsOf(w, s)) {
+      putBack(w.root, cut.host);
+      const p = w.start(true);
+      try {
+        links();
+        await p.begin();
+        await p.quiet();
+        assert.ok(await p.enters(OWN), "the start is refused");
+        assert.deepEqual(links(), history(theBox(w, "running")));
+      } catch (error) {
+        failures.push(`cut after ${cut.after}: ${(error as Error).message}\n${p.logs.join("\n")}`);
+      }
+      p.end();
+      await p.boxes.settled();
+    }
+    assert.deepEqual(failures, []);
+  });
+
+for (const s of TAKES_OVER)
+  test(`B166 box mode: ${s.name}, cut off after any of its steps, and then several starts at once, lead each history link to the home of the box and never log that one stays`, async () => {
+    const w = world();
+    const failures: string[] = [];
+    let old = 0;
+    for (const cut of await cutsOf(w, s)) {
+      putBack(w.root, cut.host);
+      const p = w.start(true);
+      const links = () => historyNames(w).map((name) => fs.readlinkSync(historyOf(w, name)));
+      await p.begin();
+      await p.quiet();
+      if (links().some((link) => link.startsWith(w.boxHome(false)))) old++;
+      try {
+        const entered = await Promise.all([1, 2, 3, 4].map(() => p.enters(OWN)));
+        assert.deepEqual(entered, [true, true, true, true], "a start is refused");
+        const home = theBox(w, "running");
+        assert.deepEqual(
+          links(),
+          historyNames(w).map((name) => join(home, ".claude", "projects", name)),
+        );
+        assert.deepEqual(
+          p.logs.filter((line) => line.includes("its history links to its old home stay")),
+          [],
+        );
+      } catch (error) {
+        failures.push(`cut after ${cut.after}: ${(error as Error).message}`);
+      }
+      p.end();
+      await p.boxes.settled();
+    }
+    assert.ok(old > 0, "a cut leaves a link to the old home");
+    assert.deepEqual(failures, []);
+  });
+
+for (const boxMode of [false, true])
+  test(`B29${boxMode ? " box mode" : ""}: Create Box of a box that ran puts no Git identity into a home its user emptied`, async () => {
+    const w = world();
+    await deleted(boxMode)(w);
+    emptyFolder(w.boxHome(boxMode));
+    const p = w.start(boxMode);
+    assert.equal((await p.create(OWN)).state, "done", p.logs.join("\n"));
+    assert.deepEqual(fs.readdirSync(theBox(w, "running")), []);
+    p.end();
+  });
+
+for (const boxMode of [false, true])
+  test(`B33${boxMode ? " box mode" : ""}: a shared box whose record and home are gone, but not its container, is set up again once a start without a project came, as setup.sh off says`, async () => {
+    const w = world();
+    const p = w.start(boxMode);
+    const at = { folder: null, projectId: null, cwd: BOX_HOME, workdir: BOX_HOME };
+    const begin = async () => {
+      await p.boxes.prepareStart("test", { box: NO_BOX, ...at, projects: async () => [], forFile: false });
+      await p.quiet();
+      return (await p.boxes.answer()).jobs.find(({ name }) => name === NO_BOX)?.state;
+    };
+    assert.equal(await begin(), "done", p.logs.join("\n"));
+    fs.rmSync(join(w.root, "data", "boxes", NO_BOX), { recursive: true });
+    fs.rmSync(join(w.homes, NO_BOX), { recursive: true, force: true });
+    assert.equal((await p.act({ action: "renew", name: NO_BOX })).state, "failed");
+    assert.equal(await begin(), "failed");
+    assert.equal((await p.act({ action: "renew", name: NO_BOX })).state, "done", p.logs.join("\n"));
+    assert.deepEqual(
+      w.containers().map(({ name, state }) => [name, state]),
+      [[containerName(NO_BOX), "running"]],
+    );
+    p.end();
   });
 
 /** The box of the project `OWN` stopped and put aside, as Podman leaves it when it ends a `rename` alone. */
