@@ -8,8 +8,10 @@ import {
   AGENT_SCHEDULE_DEFAULTS,
   agentScheduleRules,
   approvalKey,
+  approvedComplete,
   canAddRoute,
   MAX_APPROVED,
+  PairIndex,
   projectsWithSettings,
   ROUTE_WRITE_TEXTS,
   sameProjectAllowed,
@@ -23,23 +25,25 @@ import type { Settings as VaultSettings } from "../shared/settings";
 import type { TabProject } from "./boxes-view";
 import type { Tone } from "./colors";
 import type { ModelRoute } from "./connections-model";
-import { CONNECTION_TEXTS, sentence } from "./connections-texts";
+import { CONNECTION_TEXTS, sentence, thought } from "./connections-texts";
 import { lockedText, PHASE_TEXTS, phaseView } from "./sb-phase";
 import type { Known } from "./known";
+import type { RowLine } from "./list";
+import { names } from "./bundle-picker-view";
 import { addSingleService, type AddServiceProblem } from "../shared/assignment";
 import { firstBy } from "../shared/first-by";
 import { goneProjects } from "./removed-projects";
-import { lacksService } from "./sb-routes";
+import { lacksService, ROUTE_TEXTS } from "./sb-routes";
 import { modelRef, paseoTime, splitModelRef } from "../shared/paseo-values";
 import { dayClock } from "./clock";
 import { asWritten, type PillWord } from "./ui-texts";
 
 /*
- * What a project's sheet "Change" shows and allows (client/connections-sheet.tsx), worked out without React: the
- * projects it may message, each a tick with its route's pill; its switch for schedules set by agents; behind Details
- * each route's agent, messages within the project, the limits and approvals for schedules set by agents, its agent
- * schedules and what its agents are told; and, while the project lacks the messages service, one sentence with Add the
- * Service. A project Paseo no longer lists shows only what is left of it, with Remove Its Settings. Nothing is offered
+ * What a project's sheet shows and allows of its messages (client/project-messages.tsx), worked out without React, for
+ * its two rows and what each says while closed. May message: the projects it may message and the project itself, each
+ * with a switch (`Tick`), its route's pill or why it doesn't work, and a set route's agent; what its agents are told;
+ * and, while the project lacks the messages service, one sentence with Add the Service. Schedules set by agents: their
+ * switch, the approvals, the limits and its agent schedules, and why the daemon takes none now. A project Paseo no longer lists shows only what is left of it, with Remove Its Settings. Nothing is offered
  * while the job is not here, with the one table's sentence (`phaseView`, the one source of where the job is). Names and fixed
  * words only: never an address, a port, a token or a value of the instructions.
  */
@@ -137,7 +141,7 @@ export function askedAbout(
     : { to: asked, title: T.askWithin, text: alone ? T.askWithinTextAlone : T.askWithinText, lost };
 }
 
-/** A route out behind Details: its agent and archive when done, editable while the route has one rule. */
+/** What the row of a route that is set opens: its agent and archive when done, editable while the route has one rule. */
 export interface RouteDetail {
   to: string;
   title: string;
@@ -163,6 +167,12 @@ export interface SheetView {
   /** Whether anything can be changed (the job is here). */
   editable: boolean;
   /**
+   * Why the daemon takes no schedule of the project's agents now, whatever its rules say: the project has no root path,
+   * or the job isn't done, or where it is isn't known (the phase's sentence, with a jump). What the closed row says of
+   * it, and the sentence in the opened one; null while neither holds.
+   */
+  schedulesHeld: { says: RowLine; text: string; jump: "messages" | null } | null;
+  /**
    * A project Paseo no longer lists: what is left of it (`summary`) and only Remove Its Settings, waiting while it has
    * agent schedules or they are unread.
    */
@@ -174,6 +184,14 @@ export interface SheetView {
    */
   lacking: { text: string; problem: string | null } | null;
   ticks: Tick[];
+  /** Messages within the project, as one more of the routes' rows: its pill and why its route does not work. */
+  own: Tick;
+  /**
+   * Why each route that is set never lets a message through, by the project it goes to, whatever else is on: the
+   * settings allow it no message (`pairRule`), or no agent can be started there. Its row has Remove and no switch, which
+   * would show a route the daemon refuses as on.
+   */
+  refused: ReadonlyMap<string, string>;
   /** Why no route can be added now; null while one can. */
   addProblem: string | null;
   /** The agent a new route starts: `defaultAgent` of the first provider Paseo offers with a model and a mode; null while unknown or none does. */
@@ -418,9 +436,21 @@ export function sheetView(inputs: SheetInputs): SheetView {
       ? { text: PHASE_TEXTS.messagesOff, jump: "messages" as const }
       : null;
 
-  const own = Object.hasOwn(messages.agentSchedules, id) ? messages.agentSchedules[id]! : AGENT_SCHEDULE_DEFAULTS;
+  const limits = Object.hasOwn(messages.agentSchedules, id) ? messages.agentSchedules[id]! : AGENT_SCHEDULE_DEFAULTS;
   const schedulesOn = agentScheduleRules(messages, id) !== null;
   const agentSchedules = scheduleLines(id, inputs.schedules);
+  // While the job isn't done, the word of the Scheduled runs tile, which asks for a look where the job fails.
+  const runs = phase.tiles?.runs ?? null;
+  const schedulesHeld: SheetView["schedulesHeld"] =
+    (project?.rootPath ?? "") === ""
+      ? { says: { look: T.schedulesSay.noRootPath }, text: T.noRootPathHere, jump: null }
+      : phase.note !== null && runs !== null
+        ? {
+            says: runs.tone === "danger" ? { look: runs.pill } : { text: runs.pill },
+            text: phase.note,
+            jump: "messages",
+          }
+        : null;
   const told =
     inputs.instructions.state === "reading"
       ? { hint: T.toldReading, text: null }
@@ -500,6 +530,15 @@ export function sheetView(inputs: SheetInputs): SheetView {
     ...stale.map((r) => tick(r.to.id, r.to.title, r.to.listed ? T.noRootPath : T.notListed)),
   ];
 
+  const allowing = new PairIndex(messages);
+  /** Why the rules of the set route to `to` let no message through, once an agent can be started there; null while they do. */
+  const ruleProblem = (to: string): string | null =>
+    allowing.pairRule(id, to) !== null
+      ? null
+      : (rulesTo.get(to) ?? []).length > 1
+        ? T.twoRules
+        : ROUTE_TEXTS.incomplete;
+
   const self: PairRule | undefined = messages.pairs.find((r) => r.fromProject === id && r.toProject === id);
   const withinOn = self !== undefined && sameProjectAllowed(messages, id);
   const within = {
@@ -515,12 +554,38 @@ export function sheetView(inputs: SheetInputs): SheetView {
           : addProblem,
     lost: withinOn ? lostTo(id) : [],
   };
+  const inside = inputs.routes.find((r) => r.within && r.from.id === id);
+  const own: Tick = {
+    id,
+    title: T.withinSwitch,
+    on: withinOn,
+    pill: !withinOn || inside?.state.word == null ? null : { tone: inside.state.tone, word: inside.state.word },
+    // Off, why it can't be switched on, unless that is said above all routes.
+    hint: withinOn
+      ? inside?.state.tone === "warning"
+        ? inside.state.reason
+        : null
+      : within.problem === addProblem
+        ? null
+        : within.problem,
+    disabled: !editable || (!withinOn && within.problem !== null),
+    lost: within.lost,
+  };
+  const listedRoots = new Map(projects.map((p) => [p.id, p.rootPath]));
+  const refused = new Map(
+    [...ticks, own].flatMap((t): [string, string][] => {
+      if (!t.on) return [];
+      const root = listedRoots.get(t.id);
+      const why = root === undefined ? T.notListed : root === "" ? T.noRootPath : ruleProblem(t.id);
+      return why === null ? [] : [[t.id, why]];
+    }),
+  );
   const approveProblem =
-    own.allowed.length >= MAX_APPROVED
+    limits.allowed.length >= MAX_APPROVED
       ? sentence(ROUTE_WRITE_TEXTS.approvedFull)
       : (rulesProblem ?? (lists === null ? providersProblem : null));
 
-  // In the ticks' order, so Details names the routes as the list above does.
+  // In the ticks' order, as the rows that open them stand.
   const routes: RouteDetail[] = ticks
     .flatMap((t) => outTo.get(t.id) ?? [])
     .map((r) => {
@@ -541,6 +606,7 @@ export function sheetView(inputs: SheetInputs): SheetView {
     title: asWritten(title),
     notice,
     editable,
+    schedulesHeld,
     removed: removedProjects(messages, inputs.listsLatest, projects).includes(id)
       ? {
           text: T.removedText,
@@ -550,22 +616,85 @@ export function sheetView(inputs: SheetInputs): SheetView {
       : null,
     lacking,
     ticks,
+    own,
+    refused,
     addProblem,
     newAgent,
     schedulesOn,
     schedulesHint: schedulesOn
-      ? T.agentSchedulesOn(own.cap, own.minIntervalMinutes, own.maxExpiryDays)
+      ? T.agentSchedulesOn(limits.cap, limits.minIntervalMinutes, limits.maxExpiryDays)
       : T.agentSchedulesOff,
     rulesProblem,
     routes,
     within,
-    rules: own,
+    rules: limits,
     // The schema reads each approval once, so its key is its own.
-    approved: own.allowed.map((entry) => ({ key: approvalKey(entry), label: approvedLabel(entry, index), entry })),
+    approved: limits.allowed.map((entry) => ({ key: approvalKey(entry), label: approvedLabel(entry, index), entry })),
     approveProblem,
     agentSchedules,
     told,
   };
+}
+
+/** The most projects the closed row names of those the project's agents may message; the rest is counted. */
+const NAMED = 3;
+
+/** Whom a project's agents may message, and what of it doesn't work, in one line: all of it off while messages are. */
+export function messagesSays(view: Pick<SheetView, "notice" | "ticks" | "own" | "refused">): RowLine {
+  if (view.notice !== null) return { look: null, text: CONNECTION_TEXTS.messagesOff };
+  const to = view.ticks.filter((t) => t.on);
+  const on = view.own.on ? [...to, view.own] : to;
+  const fails = on.filter((t) => view.refused.has(t.id) || t.pill?.tone === "warning").length;
+  const within = CONNECTION_TEXTS.within;
+  const said = [
+    ...to.map((t) => t.title),
+    ...(view.own.on ? [to.length === 0 ? within : within.charAt(0).toLowerCase() + within.slice(1)] : []),
+  ];
+  return {
+    look: fails === 0 ? null : `${fails} ${fails === 1 ? "doesn't" : "don't"} work`,
+    text: said.length === 0 ? T.noneSet : names(said, NAMED),
+  };
+}
+
+/**
+ * Whether a project's agents may set up schedules, in one line: on only where the daemon takes them, so not while
+ * messages are off, the project has no root path, the job isn't done or nothing is approved.
+ */
+export function schedulesSays(view: Pick<SheetView, "notice" | "schedulesOn" | "schedulesHeld" | "rules">): RowLine {
+  if (!view.schedulesOn) return { look: null, text: T.schedulesSay.off };
+  if (view.notice !== null) return { look: null, text: T.schedulesSay.held };
+  if (view.schedulesHeld !== null) return view.schedulesHeld.says;
+  return view.rules.allowed.some(approvedComplete)
+    ? { look: null, text: T.schedulesSay.on(view.rules.cap) }
+    : { look: T.schedulesSay.nothingApproved };
+}
+
+/** What the closed rows of its schedules say: the approvals, or that none can be used; the limits; how many there are, or why that is not known. */
+export function approvedSays({ approved }: Pick<SheetView, "approved">): RowLine {
+  return approved.some(({ entry }) => approvedComplete(entry))
+    ? {
+        text: names(
+          approved.map(({ label }) => label),
+          2,
+        ),
+      }
+    : { look: T.schedulesSay.nothingApproved };
+}
+
+export const limitsSay = (rules: AgentScheduleRules): string =>
+  T.schedulesSay.limits(rules.cap, rules.minIntervalMinutes, rules.maxExpiryDays);
+
+export const currentSays = ({ agentSchedules: { lines, note } }: Pick<SheetView, "agentSchedules">): string =>
+  note === null
+    ? T.schedulesSay.current(lines.length)
+    : note === T.schedulesUnusable
+      ? CONNECTION_TEXTS.cantRead
+      : thought(note);
+
+/** What the closed row says of what agents are told: that there is something, nothing, or why that is not known. */
+export function toldSays({ text, hint }: SheetView["told"]): string {
+  if (text !== null) return T.toldSay.text;
+  return hint === T.toldReading || hint === T.toldUnread ? thought(hint) : T.toldSay.none;
 }
 
 /** A project by its ID where Paseo does not name it; the empty ID a document may hold, in words. */
