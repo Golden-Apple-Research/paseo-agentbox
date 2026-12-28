@@ -45,7 +45,7 @@ import {
   saveCheck,
   writeGroups,
 } from "../client/box-groups-dialogs";
-import { asksPorts, withServers } from "../client/box-ports-view";
+import { asksPorts, otherDevicesDialog, withServers } from "../client/box-ports-view";
 import { boxCounts } from "../client/box-state";
 import {
   boxGroupsSchema,
@@ -101,6 +101,7 @@ import { memoryChoices, memoryDialog, withOwnMemory } from "../client/box-memory
 import { boxSettingsSchema, DEFAULT_BOX_SETTINGS, type BoxSettings } from "../shared/box-settings";
 import type { BoxesResult, ProjectStatus, SetupResult } from "../shared/rpc";
 import { linearOnLongList, underOnLongList } from "./linear-cost";
+import { drawnIn, mounted, type Drawn } from "./source-code";
 import { propertyOptions } from "./property";
 import {
   BOX_MODE_BACK_URL,
@@ -490,7 +491,7 @@ test("B49: under each preview address of a running box stands what listens at it
   }
 });
 
-test("B49: only where the preview base is a name in a tailnet does an opened row have a button that copies the command for Tailscale, with the box's ports", () => {
+test("B49: only where the preview base is a name in a tailnet does an opened row have a button for the box's other devices, which opens the dialog for the box's ports", () => {
   const shop = (host: string, patch: Partial<Box> = {}) => {
     const base = previewBase(host);
     assert.ok(base);
@@ -498,12 +499,12 @@ test("B49: only where the preview base is a name in a tailnet does an opened row
     return boxesView(PROJECTS, answer([box("web-shop", { preview, ...patch })], { previewBase: base })).projects[0]!;
   };
   const tailnet = "https://server-a.example.ts.net";
-  const serve = (port: number) => `tailscale serve --bg --https=${port} http://127.0.0.1:${port}`;
-  const command = (r: BoxRow) => r.buttons.filter(({ label }) => label === "Copy for Tailscale").map(({ act }) => act);
-  assert.deepEqual(command(shop(tailnet)), [{ kind: "copy", text: serve(27500) }]);
+  const opens = (r: BoxRow) =>
+    r.buttons.filter(({ label }) => label === "Preview on Other Devices…").map(({ act }) => act);
+  assert.deepEqual(opens(shop(tailnet)), [{ kind: "otherDevices", title: "Web shop", ports: [27500] }]);
   assert.deepEqual(
-    command(shop(tailnet, { state: "exited", morePreviews: [`${tailnet}:27100/`, `${tailnet}:27101/`] })),
-    [{ kind: "copy", text: `${serve(27500)} && ${serve(27100)} && ${serve(27101)}` }],
+    opens(shop(tailnet, { state: "exited", morePreviews: [`${tailnet}:27100/`, `${tailnet}:27101/`] })),
+    [{ kind: "otherDevices", title: "Web shop", ports: [27500, 27100, 27101] }],
   );
   assert.ok(asksPorts(shop(tailnet).facts), "what listens is asked there too");
   // Any other base has its own way to the port; http in a tailnet is not Tailscale's proxy.
@@ -513,9 +514,81 @@ test("B49: only where the preview base is a name in a tailnet does an opened row
     "https://example.com",
     "https://ts.net.example.com",
   ])
-    assert.deepEqual(command(shop(host)), [], host);
-  assert.deepEqual(command(shop(tailnet, { preview: null })), []);
-  assert.deepEqual(command(shop(tailnet, { preview: "https://shop.example.com/" })), []);
+    assert.deepEqual(opens(shop(host)), [], host);
+  assert.deepEqual(opens(shop(tailnet, { preview: null })), []);
+  assert.deepEqual(opens(shop(tailnet, { preview: "https://shop.example.com/" })), []);
+});
+
+test("B49: the dialog for the box's other devices says what its command is for, where it is run, who can open the preview then, how long that lasts and what ends it, for each address, and never that it is set up or not", () => {
+  const one = otherDevicesDialog("Web shop", [27500]);
+  assert.deepEqual([one.title, one.confirm], ["Preview “Web shop” on Other Devices", "Copy Command"]);
+  assert.equal(one.command, "tailscale serve --bg --https=27500 http://127.0.0.1:27500");
+  assert.match(one.text, /your phone and your other computers/);
+  assert.match(one.text, /The plugin never runs it and can't tell whether it was run\.$/);
+  assert.deepEqual(
+    one.facts.map(({ label }) => label),
+    ["Command", "Where to run it", "Who can open it", "Stays on", "To end it"],
+  );
+  const value = (d: typeof one, of: string) => d.facts.find(({ label }) => label === of)?.value;
+  assert.equal(value(one, "Command"), one.command, "what is copied is what is shown");
+  assert.match(value(one, "Where to run it")!, /terminal on the computer Paseo runs on/);
+  assert.match(value(one, "Who can open it")!, /tailnet/);
+  assert.match(value(one, "Stays on")!, /computer restarts or the box is deleted/);
+  assert.equal(value(one, "To end it"), "tailscale serve --https=27500 off");
+
+  const three = otherDevicesDialog("Web shop", [27500, 27100, 27101]);
+  const serve = (port: number) => `tailscale serve --bg --https=${port} http://127.0.0.1:${port}`;
+  assert.equal(three.command, `${serve(27500)} && ${serve(27100)} && ${serve(27101)}`);
+  // One that was never served is an error to Tailscale, which must not leave those after it reachable.
+  assert.equal(
+    value(three, "To end it"),
+    "tailscale serve --https=27500 off; tailscale serve --https=27100 off; tailscale serve --https=27101 off",
+  );
+  // The screen draws these two in the code font.
+  for (const dialog of [one, three])
+    assert.deepEqual(
+      dialog.facts.filter(({ command }) => command).map(({ label }) => label),
+      ["Command", "To end it"],
+    );
+});
+
+test("where the command for the box's other devices could not be copied, the message names the button that opens its dialog again, as it is written there", () => {
+  const { open, notCopied } = BOX_TEXTS.servers.otherDevices;
+  assert.ok(notCopied.includes(` ${open} `), notCopied);
+});
+
+test("L24: the dialog for the box's other devices draws its two commands at the code size, to select, word for word as they are run and copied, each under its label once they cover several addresses", () => {
+  const copied: string[] = [];
+  const draw = mounted<[object], Drawn>("client/boxes-screen.tsx", "OtherDevicesModal", {
+    ...{ BOX_TEXTS, otherDevicesDialog, useCopy: () => (text: string) => copied.push(text) },
+    // As `mounted` has it, with the text an element holds, which it leaves out.
+    element: (tag: string, props: object | null, ...held: unknown[]) => ({
+      tag,
+      props: { ...props, text: held.filter((child) => typeof child === "string").join("") },
+      children: held.flat(Infinity).filter((child) => typeof child === "object" && child !== null),
+    }),
+  });
+  for (const ports of [[27500], [27500, 27100]]) {
+    const drawn = draw({ title: "Web shop", ports, theme: { colors: {} }, close: () => undefined });
+    const [lines] = drawnIn(drawn, "DialogFacts");
+    const commands = (lines!.props.facts as Array<{ label: string; value: string | Drawn }>).flatMap(
+      ({ label, value }) => (typeof value === "string" ? [] : [{ label, tag: value.tag, ...value.props }]),
+    );
+    const dialog = otherDevicesDialog("Web shop", ports);
+    const end = dialog.facts.at(-1)!.value;
+    assert.deepEqual(
+      commands.map(({ label, tag, size, line, selectable, text }: Record<string, unknown>) => [
+        ...[label, tag, size, line, selectable, text],
+      ]),
+      [
+        ["Command", "Words", "code", "code", true, dialog.command],
+        ["To end it", "Words", "code", "code", true, end],
+      ],
+    );
+    assert.equal(lines!.props.stacked, ports.length > 1);
+    (drawnIn(drawn, "DialogButtons")[0]!.props.onConfirm as () => void)();
+    assert.equal(copied.pop(), dialog.command);
+  }
 });
 
 test("B197: a box with another number of previews than set says so in its opened row; one without a preview, or while the setting is not read, says nothing", () => {
@@ -4283,6 +4356,7 @@ test("L27: a dialog of the Boxes tab says what happens in at most two sentences,
     boxModeDialog("paseo.service"),
     forceDialog("stop", "web-shop")!,
     forceDialog("restart", "web-shop")!,
+    otherDevicesDialog("Web shop", [27500]),
     { title: move.title, text: move.hint },
     { title: edit.title, text: edit.intro },
     { title: edit.title, text: edit.goes! },
