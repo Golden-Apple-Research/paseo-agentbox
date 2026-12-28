@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, readlink, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { infisicalUrlProblem, type Settings } from "../shared/settings";
 import {
   expandPath,
@@ -9,7 +9,7 @@ import {
   type CredentialFiles,
   type CredentialPair,
 } from "./credentials";
-import type { DataFolder } from "./data-dir";
+import { CUT_OFF_AFTER_MS, type DataFolder } from "./data-dir";
 import { logLine, outside } from "./log-text";
 import { RpcError } from "./stop";
 import { wallMs } from "./time";
@@ -19,12 +19,6 @@ const VALUE = /^[\x21-\x7e]+$/;
 
 /** In the fingerprint file, for a pair of an earlier version that belongs to no address known. */
 const NO_ADDRESS = "none";
-
-/**
- * How long ago the last write to what a save left beside the files must be before a start takes it for cut off: far
- * longer than a save takes, so a save of another process still under way keeps its files.
- */
-const CUT_OFF_AFTER_MS = 10 * 60_000;
 
 /** Scheme, host and port of an Infisical URL, spelled one way: what a stored pair belongs to. */
 const addressOf = (infisicalUrl: string): string => new URL(infisicalUrl).origin;
@@ -79,6 +73,41 @@ export class CredentialStore {
   /** Credential paths were set by hand: files the user manages, which *Store* never writes; new ones are stored beside them. */
   setByHand(settings: Settings): boolean {
     return (!!settings.clientIdFile || !!settings.clientSecretFile) && !this.inUse(settings);
+  }
+
+  /**
+   * A save or a deletion here changes the pair `settings` name: one of their paths leads through the place of a stored
+   * file, by whatever link or mount of its folder, also while that file is missing or a link itself. A hard link keeps
+   * its file when the one here is replaced, so it is none. A path that cannot be followed for another reason than that
+   * nothing is there may lead here, so it counts as one that does.
+   */
+  async changes(settings: Settings): Promise<boolean> {
+    if (this.inUse(settings)) return true;
+    for (const path of [settings.clientIdFile, settings.clientSecretFile])
+      if (path !== "" && (await this.mayPassHere(path))) return true;
+    return false;
+  }
+
+  private async mayPassHere(path: string): Promise<boolean> {
+    let at: string;
+    try {
+      at = expandPath(path);
+    } catch {
+      return false; // As in `mayLeadHere`.
+    }
+    try {
+      const names = [this.clientIdFile, this.clientSecretFile].map((own) => basename(own));
+      const here = await folderAt(this.dir);
+      for (let links = 0; links <= MAX_LINKS; links++) {
+        if (names.includes(basename(at)) && (await folderAt(dirname(at))) === here) return true;
+        const target = await linkTarget(at);
+        if (target === null) return false;
+        at = target;
+      }
+      return false;
+    } catch (error) {
+      return !nothingThere(error);
+    }
   }
 
   /** When both files were last written, or null when one is missing. */
@@ -174,8 +203,7 @@ export class CredentialStore {
       }
       return false;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      return code !== "ENOENT" && code !== "ENOTDIR";
+      return !nothingThere(error);
     }
   }
 
@@ -256,4 +284,38 @@ export class CredentialStore {
 
 function fingerprint(id: string, secret: string): string {
   return createHash("sha256").update(`${id}\n${secret}`).digest("hex");
+}
+
+/** The most links the system follows in one path; a login gets no file by a longer chain. */
+const MAX_LINKS = 40;
+
+const codeOf = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | null)?.code;
+
+/** A path was not followed because nothing is there. */
+const nothingThere = (error: unknown): boolean => codeOf(error) === "ENOENT" || codeOf(error) === "ENOTDIR";
+
+/**
+ * The folder `path` leads to by what it is, so the same for every link and mount that leads to it; one that is missing
+ * by its name in the folder it would be made in.
+ */
+async function folderAt(path: string): Promise<string> {
+  try {
+    const { dev, ino } = await stat(path, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch (error) {
+    if (codeOf(error) !== "ENOENT" || dirname(path) === path) throw error;
+  }
+  const target = await linkTarget(path);
+  return target !== null ? folderAt(target) : `${await folderAt(dirname(path))}/${basename(path)}`;
+}
+
+/** Where the link at `path` leads, joined as text, since `..` after a link is not what `join` makes of it; null for none. */
+async function linkTarget(path: string): Promise<string | null> {
+  try {
+    const target = await readlink(path);
+    return isAbsolute(target) ? target : `${dirname(path)}/${target}`;
+  } catch (error) {
+    if (codeOf(error) === "EINVAL" || nothingThere(error)) return null;
+    throw error;
+  }
 }
