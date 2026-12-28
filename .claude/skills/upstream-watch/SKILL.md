@@ -73,14 +73,17 @@ so a launch error shown otherwise, or not shown, is a finding. A shorter time, o
   pages and filters, where a created agent lands) stands once in the tests' fake host, `test/fake-host.ts`, with the
   Paseo it follows (`PASEO_VERSION`, the SDK version in `package.json`), pinned in `test/sb-fake-host.test.ts`: an
   SDK update or a changed call is compared there; the stop and its time
-  budget; `PASEO_HOME` and the data folder (`server/data-dir.ts`); the client hooks and UI components, several
-  `addSettingsScreen` shown as tabs and `openSettings(<id>)` (the Overview's tiles and the Connections page's jumps),
+  budget; `PASEO_HOME` and the data folder (`server/data-dir.ts`); the client hooks and UI components, one
+  `addSettingsScreen`, above which Paseo draws no bar of tabs (two would bring its own back, L30), and
+  `openSettings(<id>)` (the Connections page's jumps, the panel and a tapped push), which opens that page also while it is open,
   `addScreen`, `openScreen`, `addSidebarFooterItem` and `addCommandCenterItem` (the threads screen, the Connections
   page and the Resources screen, which has no row in the sidebar's footer), and `layout.compact` of a settings screen's props. Two limits
   of Paseo's own components are written in `docs/reference.md` ("Two things there are laid out by Paseo"):
   `SettingsRow` lays out a pill given to it itself, also on a phone, and `SettingsSelect` takes options as plain
   text only, so the Claude accounts tab's project picker shows no account mark. A row that lets a child pill be
   laid out by its caller, or a select that takes a piece as an option, is a question for those sentences.
+  A row of Paseo without a word, drawn to be measured (`client/paseo-rows.tsx`, L29), has the padding of every other
+  one; a row whose padding depends on what stands in it is a question for that measure.
   `SettingsInput` (an account's name and its token's date) takes its text from `initialValue` once, so the tab remounts one
   by its key to show the saved value again; one that reads it on every render is a question for that key. Every write
   of a whole settings document goes through `updateDocument` and every reset through `resetDocument`
@@ -565,9 +568,10 @@ so a launch error shown otherwise, or not shown, is a finding. A shorter time, o
   loaded again also `backgroundWork`. For the data folder and the stop:
   `plugin-data`, `dataDir`, `SIGTERM` and `shutdown`. For the usage source: `UsageReport`, `UsageWindow`,
   `UsageDetail`, `UsageAccount` and `UsageScope`. For the client hooks and UI components the tabs use: `useRpc`,
-  `useWorkspace`, `useToast`, `SettingsAction`, `SettingsCard`, `SettingsSection`, `WorkspaceRowBadge`,
+  `useWorkspace`, `useToast`, `WorkspaceRowBadge`,
   `ExternalLink`, `Icon`, `PluginSurfaceProps`, `PluginHostProps`, `PluginWorkspace`, `PluginClientContext`, `role=`
-  and `"react-native"` among the compiler's externals. For the theme colours: `deriveBorder`, `translucentStep`,
+  and `"react-native"` among the compiler's externals. Two components the plugin does not draw: `SettingsCard`, which
+  pulls Paseo's rows out to its edge (L29), and `SettingsAction`, whose height the plugin's buttons have (`BUTTON_HEIGHT`). For the theme colours: `deriveBorder`, `translucentStep`,
   `paintHexOver`, `foregroundMuted`, `statusSuccess`, `statusWarning`, `statusDanger`, `border:`, `appearance` and a
   hex colour such as `#fff`; for the type scale: `FONT_SIZE` and `UI_BASE_FONT_SIZE`. For a plugin marked
   required: `RequiredPlugin`, `requiredRestart` and `requiredFailure`. For the Paseo CLI's daemon: `PASEO_PASSWORD`,
