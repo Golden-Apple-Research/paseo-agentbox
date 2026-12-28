@@ -105,8 +105,12 @@ running_of() {
   local mark="AGENTBOX_LOCK_RUN=$1" marked
   shift
   marked=$(grep -lsxzF -- "$mark" /proc/[0-9]*/environ | tr -cd '0-9\n' | tr '\n' ' ')
-  ps -eo pid=,ppid=,stat= | awk -v roots="$* $marked" '
-    $3 !~ /^Z/ { parent[$1] = $2 }
+  # Not `ps`: it catches SIGTERM and SIGHUP itself, also when they are ignored here, so one to the group would end it
+  # with an empty list.
+  grep -hsE '^(State|Pid|PPid):' /proc/[0-9]*/status | awk -v roots="$* $marked" '
+    $1 == "State:" { state = $2 }
+    $1 == "Pid:" { pid = $2 }
+    $1 == "PPid:" && state != "Z" { parent[pid] = $2 }
     END {
       n = split(roots, root, " ")
       for (i = 1; i <= n; i++) if (root[i] in parent) found[root[i]] = 1
@@ -121,7 +125,7 @@ running_of() {
 end_run() {
   local pids asked=" " pid stop=$((SECONDS + 5))
   # A second signal, to the whole group too, must not end this before it is done.
-  trap '' TERM HUP INT
+  trap '' TERM HUP INT QUIT
   pids=$(running_of "$1" "$2")
   while [ -n "$pids" ]; do
     for pid in $pids; do

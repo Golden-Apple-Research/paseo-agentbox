@@ -234,6 +234,30 @@ test("a signal to the whole group, also a second one, ends every program of the 
   }
 });
 
+test("signals that keep coming to the whole group do not hide a program of the run that still goes on", async () => {
+  for (const signal of ["SIGTERM", "SIGQUIT"] as const) {
+    const repo = repository();
+    const command =
+      '(trap "" TERM INT QUIT; echo $BASHPID >"$0/new"; mv "$0/new" "$0/child"; exec sleep 600) & ' +
+      'trap "" INT; while :; do sleep 0.1; done';
+    const run = repo.start(["bash", "-c", command, repo.path(".")]);
+    await repo.started("child");
+    const group = -run.child.pid!;
+    process.kill(group, "SIGTERM");
+    // One after the other until the group is empty, so some fall into a look at what still runs.
+    const ended = () => {
+      try {
+        return !process.kill(group, signal);
+      } catch {
+        return true;
+      }
+    };
+    await until(ended, `${signal}: every program of the run is gone`, { everyMs: 1 });
+    assert.equal(alive(Number(readFileSync(repo.path("child"), "utf8"))), false);
+    assert.equal(repo.run(["--alone", "true"]).status, 0);
+  }
+});
+
 test("a signal right after the run began is not lost", async () => {
   const repo = repository();
   // A supervisor that is slow between its first steps, so the signal surely falls between them.
