@@ -21,6 +21,7 @@ import {
   type Queue,
   type Start,
   type StartedEntry,
+  type Told,
   type WaitingEntry,
   type Waits,
 } from "./format";
@@ -48,6 +49,11 @@ export type Hold =
   | { by: "starting" | "notStarted" | "unclear"; number: number }
   /** The queue changed, or was about to, while the start was reserved. */
   | { by: "changed" }
+  /**
+   * A start with new IDs takes the order of the settings, and there is none: project, model or mode is not chosen, Paseo
+   * no longer has the project, or it didn't say its projects.
+   */
+  | { by: "choices" | "project" | "projectUnknown" }
   | { by: Question; answer: "none" | "unknown" };
 
 /** The entry whose turn it is: the first in the list that waits for none before it, or null. */
@@ -133,13 +139,23 @@ export type SeenStep =
   /** It has its task: it works. After an unclear start only on proof, the task in the chat's history. */
   | { do: "works"; agentId: string }
   | { do: "needsYou"; agentId: string; why: "question" | "failed" | "interrupted" | "unclear"; detail: string | null }
-  | { do: "yourTurn"; agentId: string; why: "rests" | "archived" }
-  | { do: "notStarted"; agentId: string; outcome: "failed" | "spent" | "unclear"; detail: string | null };
+  | { do: "yourTurn"; agentId: string; why: "rests" | "archived" | "gone" }
+  | {
+      do: "notStarted";
+      agentId: string;
+      outcome: "failed" | "spent" | "unclear";
+      /** Whether Paseo has a chat of it, as far as it said; not where left out. */
+      chat?: boolean;
+      detail: string | null;
+    };
 
 /** The task is about to be sent into the chat: in the file before Paseo is asked to (`Start.sent`). */
 export type SendStep = { do: "sends"; agentId: string };
 
-export type Step = OwnerStep | SeenStep | SendStep;
+/** The owner is about to be told `what` of entries that wait for him: in the file before he is, of all or of none. */
+export type ToldStep = { do: "told"; numbers: readonly number[]; what: Told };
+
+export type Step = OwnerStep | SeenStep | SendStep | ToldStep;
 
 /**
  * What a start is whose chat can come to nothing more: `spent`, so that *Try Again* takes new IDs and sends the task into
@@ -162,6 +178,7 @@ const FROM = {
   needsYou: ["working", "needsYou", "yourTurn"],
   yourTurn: ["working", "needsYou", "yourTurn"],
   notStarted: ["starting"],
+  told: ["needsYou", "yourTurn", "notStarted"],
   again: ["notStarted"],
 } as const satisfies Record<string, readonly StartedEntry["state"][]>;
 
@@ -265,9 +282,13 @@ function closed(
   return { ok: true, queue: { ...queue, entries, closed: past } };
 }
 
-/** `queue` with `next` in the place of the entry of its number; unchanged when only its time would differ. */
+/**
+ * `queue` with `next` in the place of the entry of its number; unchanged when only its time would differ, and what the
+ * owner was told of it: that goes with the state.
+ */
 function replaced(queue: Queue, before: Entry, next: Entry): Decided {
-  if (sameData({ ...next, since: before.since }, before)) return { ok: true, queue };
+  const told = "told" in before && "told" in next ? { told: before.told } : {};
+  if (sameData({ ...next, since: before.since, ...told }, before)) return { ok: true, queue };
   return { ok: true, queue: { ...queue, entries: queue.entries.map((e) => (e === before ? next : e)) } };
 }
 
@@ -317,6 +338,21 @@ export function applyStep(queue: Queue, step: Step, now: number): Decided {
       const waits: Waits = step.others === "start" ? { on: "settled" } : { on: "skipped", number: step.number };
       return closed(queue, found.entry, "skipped", waits, now);
     }
+    case "told": {
+      const told = new Map<Entry, Entry>();
+      for (const number of step.numbers) {
+        const found = startedIn(
+          queue.entries.find((e) => e.number === number),
+          step.do,
+        );
+        if (!found.ok) return found;
+        const { entry } = found;
+        if ("told" in entry && !entry.told.includes(step.what))
+          told.set(entry, { ...entry, told: [...entry.told, step.what] });
+      }
+      if (told.size === 0) return { ok: true, queue };
+      return { ok: true, queue: { ...queue, entries: queue.entries.map((e) => told.get(e) ?? e) } };
+    }
     case "sends":
     case "works":
     case "needsYou":
@@ -341,14 +377,16 @@ function seenAs(step: SeenStep, start: Start) {
     case "works":
       return { state: "working" as const };
     case "needsYou":
-      return { state: "needsYou" as const, why: step.why, detail: detailOf(step.detail) };
+      return { state: "needsYou" as const, why: step.why, detail: detailOf(step.detail), told: [] };
     case "yourTurn":
-      return { state: "yourTurn" as const, why: step.why };
+      return { state: "yourTurn" as const, why: step.why, told: [] };
     case "notStarted":
       return {
         state: "notStarted" as const,
         outcome: step.outcome === "spent" ? spentOutcome(start) : step.outcome,
+        chat: step.chat ?? false,
         detail: detailOf(step.detail),
+        told: [],
       };
   }
 }

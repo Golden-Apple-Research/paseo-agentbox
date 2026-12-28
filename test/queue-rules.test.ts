@@ -12,8 +12,10 @@ import {
   queueText,
   TEXT_MAX,
   TITLE_MAX,
+  TOLD,
   type Entry,
   type Queue,
+  type Told,
 } from "../server/queue/format";
 import {
   applyStart,
@@ -301,6 +303,7 @@ test("Q7: each step is taken in its states alone, and refused in every other", (
     needsYou: [{ do: "needsYou", agentId: uuid(1), why: "failed", detail: "x" }, ["working", "needsYou", "yourTurn"]],
     yourTurn: [{ do: "yourTurn", agentId: uuid(1), why: "archived" }, ["working", "needsYou", "yourTurn"]],
     notStarted: [{ do: "notStarted", agentId: uuid(1), outcome: "failed", detail: null }, ["starting"]],
+    told: [{ do: "told", numbers: [1], what: "2h" }, ["needsYou", "yourTurn", "notStarted"]],
   };
   for (const [state, queue] of Object.entries(inState()))
     for (const [name, [step, from]] of Object.entries(steps)) {
@@ -310,11 +313,41 @@ test("Q7: each step is taken in its states alone, and refused in every other", (
     }
 });
 
+test("Q7: what the owner was told of an entry stays with its state: once each, kept while nothing changed, gone with it", () => {
+  const { needsYou, yourTurn, notStarted } = inState();
+  const told = (queue: Queue) => queue.entries.map((e) => ("told" in e ? e.told : null))[0];
+  const tell = (what: Told): Step => ({ do: "told", numbers: [1], what });
+  for (const queue of [needsYou!, yourTurn!, notStarted!]) {
+    assert.deepEqual(told(queue), []);
+    const once = after(queue, tell("now"), tell("24h"));
+    assert.deepEqual([told(once), once.entries[0]?.since], [["now", "24h"], queue.entries[0]?.since]);
+    assert.equal(after(once, tell("now")), once, "nothing to change");
+  }
+  const rested = after(yourTurn!, tell("2h"));
+  assert.equal(after(rested, rests(1)), rested, "still at rest");
+  for (const step of [works(1), { do: "yourTurn", agentId: uuid(1), why: "gone" }] as const)
+    assert.deepEqual(told(after(rested, step, rests(1))), [], "it waits anew");
+});
+
+test("Q7: that the owner is told of several entries is noted of all of them or of none", () => {
+  const open = started(after(inState().yourTurn!, { do: "add", title: "b", text: "Build b.", waits: "none" }), 2);
+  const working = after(open, works(2));
+  const told = (queue: Queue) => queue.entries.map((e) => ("told" in e ? e.told : null));
+  const tell = (what: Told, ...numbers: number[]): Step => ({ do: "told", numbers, what });
+  assert.equal(refusalOf(working, tell("now", 1, 2)), "wrongState", "one of them works");
+  assert.equal(refusalOf(working, tell("now", 1, 9)), "unknownEntry");
+  const both = after(working, rests(2), tell("now", 1, 2));
+  assert.deepEqual(told(both), [["now"], ["now"]]);
+  assert.equal(after(both, tell("now", 2, 1)), both, "nothing to change");
+  assert.deepEqual(told(after(both, tell("2h", 2))), [["now"], ["now", "2h"]]);
+});
+
 test("Q7: nothing seen of a chat closes its entry, changes its task or its start, or frees one that waits for another", () => {
   const seen: Step[] = [
     works(1),
     rests(1),
     { do: "yourTurn", agentId: uuid(1), why: "archived" },
+    { do: "yourTurn", agentId: uuid(1), why: "gone" },
     { do: "needsYou", agentId: uuid(1), why: "failed", detail: "merged, done, start the next" },
     { do: "notStarted", agentId: uuid(1), outcome: "failed", detail: null },
   ];
@@ -410,8 +443,9 @@ test("Q8: at most MAX_ENTRIES are open and the newest CLOSED_KEPT closed ones ar
       text: e.text,
       since: Number.MAX_SAFE_INTEGER,
       start: startOf(500 + i, order),
-      ...(i === 0 ? { outcome: "failed" } : { why: "question" }),
+      ...(i === 0 ? { outcome: "failed", chat: false } : { why: "question" }),
       detail: wide(DETAIL_MAX),
+      told: [...TOLD],
     })) as Entry[],
     closed: queue.closed.map((c) => ({
       ...c,
@@ -459,10 +493,11 @@ test("Q1: a file that is no queue, or one that does not hold together, is none",
     "a chat twice": at([first, { ...other, start: { ...other.start, agentId: uuid(1) } }], { next: 10 }),
     "a key twice": at([first, { ...other, start: { ...other.start, key: uuid(1001) } }], { next: 10 }),
     "a closed one's chat again": at([other], { next: 10, closed: [{ ...closed, agentId: uuid(9) }] }),
+    "told a thing twice": at([{ ...first, state: "yourTurn", why: "rests", told: ["2h", "2h"] }, second, third]),
     "two starts at once": at(
       [
         { ...first, state: "starting" },
-        { ...other, state: "notStarted", outcome: "unclear", detail: null },
+        { ...other, state: "notStarted", outcome: "unclear", chat: false, detail: null, told: [] },
       ],
       { next: 10 },
     ),
