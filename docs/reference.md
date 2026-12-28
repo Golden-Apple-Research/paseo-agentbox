@@ -227,7 +227,8 @@ Paseo does not remove it when you uninstall the plugin.
   (invariant B33); gone afterwards.
 - `queue/queue.json` (mode 600): the queue of tasks, with each entry's title and text, what its chat was started with, what
   its owner was told of it, and the last 100 closed entries ([Security](security.md#queue-of-tasks)). It is written once
-  the queue changes; while it is there but can't be read, the queue starts nothing and leaves it as it is.
+  the queue changes; while it is there but can't be read, the queue starts nothing and leaves it as it is. What a write of it
+  left beside it when the daemon ended in the middle is deleted once the queue is read again.
 - `queue/settings.json` (mode 600): what is set for the queue in the [*Queue* tab](#the-queue-tab): on or off, project, model,
   mode and limits; no title and no text. Without it the queue is off.
 - `queue-holders/<id>` (mode 600): the pid and start time of the process of the plugin that has the queue's file (invariant
@@ -652,7 +653,7 @@ all times what it waits for:
 | *Starting…* | Its chat is being made |
 | *Working* | Its chat works, or something of it runs in the background |
 | *Waits for a Claude account* | Its account has no room; the chat goes on by itself |
-| *Needs you* | Its chat asks a question, its last turn failed, or a restart interrupted it |
+| *Needs you* | Its chat asks a question, its last turn failed (also at an account's limit with [automatic switching](claude-accounts.md#automatic-switching) off), or a restart interrupted it |
 | *Your turn* | Its chat rests: it is done, or asks in its text, which Paseo can't tell apart |
 | *Not started*, *Start unclear* | The queue stands still until you press *Try Again* or *Skip…* |
 
@@ -671,9 +672,10 @@ and has it measure anew when it opens, once a minute, and at *Updated 3:12 PM*. 
 another window was first, nothing is changed, the list is read again, and what you typed stays. When no answer comes, the tab
 says that it isn't known whether it was saved.
 
-**Pushes** come when the queue stands still, when a restart interrupted chats, and when an entry has waited for you for 2 and
-for 24 hours, not when a chat asks its question. They name the project and, where it is about one entry, its number, never
-its title. The settings are saved at once, in [a file of the plugin's own](#files-the-plugin-keeps). What the queue doesn't do:
+**Pushes** come when the queue stands still (not while you paused it, unless the queue can't be read, as nobody knows then
+that it is paused), when a restart interrupted chats, and when an entry has waited for you for 2 and for 24 hours, not when
+a chat asks its question. They name the project and, where it is about one entry, its number, never its title. The settings
+are saved at once, in [a file of the plugin's own](#files-the-plugin-keeps). What the queue doesn't do:
 [Limits](limits.md#queue-of-tasks); who can change it: [Security](security.md#queue-of-tasks).
 
 ## The Connections page

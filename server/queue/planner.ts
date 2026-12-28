@@ -84,8 +84,8 @@ const ASK_MS = 15_000;
 /** For *Continue*: Paseo opens a chat whose process has ended before it answers. */
 const CONTINUE_MS = 30_000;
 
-/** The settings as the planner reads them, and hears of a change of them. */
-export type QueueSettingsHandle = Pick<QueueSettingsStore, "read" | "subscribe">;
+/** The settings as the planner reads them, hears of a change of them, and closes them. */
+export type QueueSettingsHandle = Pick<QueueSettingsStore, "read" | "subscribe" | "close">;
 
 export interface PlannerDeps {
   /** Whether the daemon runs in box mode. */
@@ -96,7 +96,7 @@ export interface PlannerDeps {
   settings: QueueSettingsHandle;
   setup: (paseo: PaseoCalls) => Promise<readonly SetupLine[]>;
   boxes: Pick<Boxes, "memoryNow">;
-  accounts: Pick<ClaudeAccounts, "roomForStart" | "seesTo" | "gatewaySet" | "label">;
+  accounts: Pick<ClaudeAccounts, "roomForStart" | "chatToCome" | "seesTo" | "gatewaySet" | "label">;
   log: (line: LogText) => void;
   /** The wall clock in ms. */
   now?: () => number;
@@ -160,12 +160,16 @@ export class QueuePlanner {
       return this.#paseo;
     };
     this.#store = deps.store ?? new QueueStore(deps.data, lifetime, { now: this.#now });
-    this.#starter = new QueueStarter({ store: this.#store, paseo, time });
+    this.#starter = new QueueStarter({ store: this.#store, paseo, time, accounts });
     this.#room = new QueueRoom({ time, paseo, boxes, accounts, ...(deps.memory ? { host: deps.memory } : {}) });
     this.#watch = new QueueWatch({ paseo, time, accounts });
     if (this.#here !== "here") return;
     // The last step: what a start or a press still writes has ended by then, or never will.
-    lifetime.own("report", () => this.#store.close());
+    // The settings first: whoever has the queue's file changes them alone.
+    lifetime.own("report", async () => {
+      await deps.settings.close();
+      await this.#store.close();
+    });
     const looks = () => {
       if (this.#paseo !== null) this.#life.background(() => this.#lookNow());
     };
@@ -230,6 +234,11 @@ export class QueuePlanner {
   /** What this host lacks for a queue, null for nothing. */
   get lacks(): "boxMode" | null {
     return this.#here === "here" ? null : this.#here;
+  }
+
+  /** Why this process doesn't have the queue, null while it has it: another one does, or it can't be found out. */
+  get without(): "elsewhere" | "unreadable" | null {
+    return this.#store.without;
   }
 
   /** Whether the setup closes all starts, asked now: `unknown` also before the plugin has its client. */
@@ -298,7 +307,8 @@ export class QueuePlanner {
   /**
    * *Continue* of the entry `number`, interrupted by a restart: tells its chat to go on, once however often it is
    * pressed, as Paseo knows the message by its ID. Looks at the chat first; one that isn't interrupted any more is only
-   * noted as it is. `unknown`: Paseo didn't say whether it took the message, and the next look tells.
+   * noted as it is. That it is told is in the file first (`continued`), so a restart that interrupts it before it works is
+   * another interruption, with another ID. `unknown`: Paseo didn't say whether it took the message, and the next look tells.
    */
   goOn(revision: number, number: number): Promise<Outcome | NotTried> {
     return this.#pressed(async () => {
@@ -314,15 +324,10 @@ export class QueuePlanner {
       const sight = await this.#watchOne(entry);
       if (paseo === null || !sight.known)
         return { is: "unknown", error: new Error("Paseo did not say how the chat is") };
-      const now = this.#queue ?? queue;
-      if (
-        !sameData(
-          now.entries.find((e) => e.number === number),
-          entry,
-        )
-      )
-        return { is: "refused", refusal: { why: "stale" }, queue: now };
       const { agentId } = entry.start;
+      const noted = await this.#write({ do: "continues", agentId }, [entry]);
+      if (noted === null) return { is: "refused", refusal: { why: "stale" }, queue: this.#queue ?? queue };
+      if (noted.is !== "saved" && noted.is !== "same") return noted;
       try {
         await this.#life
           .deadline(CONTINUE_MS, this.#life.signal)
@@ -717,7 +722,9 @@ export class QueuePlanner {
       if (!("told" in entry)) continue;
       const waits = now - entry.since;
       const settled = waits >= SETTLES_MS;
-      const stops = entry.state === "notStarted" || (entry.state === "needsYou" && entry.why === "unclear" && settled);
+      const unclear = entry.state === "needsYou" && entry.why === "unclear" && settled;
+      // A queue its owner paused starts nothing anyway: that something stops it is news once it goes on.
+      const stops = !queue.paused && (entry.state === "notStarted" || unclear);
       if (entry.state === "needsYou" && entry.why === "interrupted" && !entry.told.includes("now")) {
         if (settled) interrupted.push(entry);
         else moreToCome = true;
@@ -761,7 +768,8 @@ export class QueuePlanner {
     if (this.#stood === null || (!this.#stood.told && this.#stood.why !== why))
       this.#stood = { why, since: now, told: false };
     const { since, told } = this.#stood;
-    const waits = this.#queue === null || nextUp(this.#queue) !== null;
+    // One its owner paused starts nothing anyway: told once it goes on.
+    const waits = this.#queue === null || (nextUp(this.#queue) !== null && !this.#queue.paused);
     // Nobody knows whether the queue is on while the settings can't be read or are not valid, unless it was.
     const unsure = !this.#wasOn && (why === "settingsUnread" || why === "settingsInvalid");
     if (told || now - since < SETTLES_MS || !waits || unsure) return;

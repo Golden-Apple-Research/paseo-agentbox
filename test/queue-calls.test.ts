@@ -3,8 +3,9 @@
 // themselves: test/queue-rules.test.ts.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { holderOf } from "../server/lock-reader.mjs";
 import { refusedCaller } from "../server/queue/calls";
 import { MAX_ENTRIES, TEXT_MAX, TITLE_MAX } from "../server/queue/format";
 import { QueueSettingsStore } from "../server/queue/settings";
@@ -201,6 +202,51 @@ test("Q24: a change decided on an older queue, or on older settings, is refused 
   for (const change of Object.values(SETTINGS))
     assert.deepEqual(await s.set(change, settings.revision), stale, change.do);
   assert.deepEqual(s.files(), before);
+});
+
+test("Q17: while another process has the queue, or nobody can say which one, no change goes through, of its settings neither, also when they are not valid", async (t) => {
+  for (const is of ["elsewhere", "unreadable"] as const)
+    for (const valid of [true, false]) {
+      const s = await stage(t, {
+        first: ({ h }) => {
+          const data = join(h.dir, "data");
+          const holder = join(data, "queue-holders", "00000000-0000-4000-8000-0000000000aa");
+          mkdirSync(dirname(holder), { mode: 0o700 });
+          writeFileSync(holder, holderOf(process.pid)!, { mode: 0o600 });
+          // Open to others, it says nothing.
+          if (is === "unreadable") chmodSync(holder, 0o644);
+          if (!valid) writeFileSync(join(data, "queue", "settings.json"), '{"on":"yes"}', { mode: 0o600 });
+        },
+      });
+      const before = s.files();
+      assert.deepEqual(await s.change(STEPS.add), { is });
+      for (const change of Object.values(SETTINGS))
+        assert.deepEqual(await s.set(change), { is }, `${change.do}, valid: ${valid}`);
+      assert.deepEqual(s.files(), before);
+    }
+});
+
+test("Q17: once it can be said who has the queue its settings can be changed again, without a press on Read Again", async (t) => {
+  let holder = "";
+  const s = await stage(t, {
+    first: ({ h }) => {
+      holder = join(h.dir, "data", "queue-holders", "00000000-0000-4000-8000-0000000000aa");
+      mkdirSync(dirname(holder), { mode: 0o700 });
+      writeFileSync(holder, holderOf(process.pid)!, { mode: 0o600 });
+      chmodSync(holder, 0o644);
+    },
+  });
+  assert.deepEqual(await s.set(SETTINGS.chats), { is: "unreadable" });
+  rmSync(holder);
+  assert.deepEqual(await s.set(SETTINGS.chats), { is: "done" });
+  assert.deepEqual(await s.change(STEPS.add), { is: "done" });
+});
+
+test("Q17: the process that has the queue changes its settings also while the queue itself can't be read", async (t) => {
+  const s = await stage(t, { first: ({ h }) => chmodSync(join(h.dir, "data", "queue", "queue.json"), 0o644) });
+  assert.equal((await s.read()).cause?.why, "unreadable");
+  assert.deepEqual(await s.change(STEPS.add), { is: "unreadable" });
+  assert.deepEqual(await s.set(SETTINGS.chats), { is: "done" });
 });
 
 test("Q24: a title or a task that is empty or too long, and one entry too many, are refused in the answer", async (t) => {

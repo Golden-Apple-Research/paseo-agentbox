@@ -17,8 +17,6 @@ Not covered: how a turn ended is read from what Paseo 0.23.0 writes (`turnMetric
 Should Paseo lose that of a turn that ended, the turn counts as one without an end: after a restart of the daemon its
 entry then says *interrupted*, and *Continue* tells the chat to go on once more.
 That a push is due is written before it is sent, so an end of the process between the two loses it.
-An end of the process between Paseo's yes to *Continue* and the note of it leaves the entry *interrupted* until the next
-look.
 
 ### Q16
 
@@ -43,16 +41,29 @@ and the old process still runs.
 Each writes a file of its own (`queue-holders/`), which names it by its pid and start time as the boxes' lock files do,
 and only then reads the others: who sees a live one takes its own back, changes nothing and asks again at its next look.
 So of two at the same time one at most goes on.
-A process gives the file up as the last step of its stop, once no write of it is under way any more; one that was killed
-holds nothing.
+A process gives the file up as the last step of its stop, once no write of it is under way any more, the one that takes a
+late start back (Q16) included, and none of the settings; one that was killed holds nothing.
+The settings of the queue are changed by the process that has the file alone, also where they are not valid, and by none
+that can't find out who has it.
+What a write of either file cut off by the end of its process left beside it, with the tasks' texts in it, is deleted by the
+next process as it takes the file.
 
 **Test:**
 
 - "Q17: of two processes on one folder only the first reads and writes the queue, until it has ended or given it up",
-  "Q17: the file is given up only once a write that takes too long has ended", "Q17: of processes that ask at the same
-  time one at most has the file, and one of them comes to it" in `test/queue-store.test.ts`
-- "Q17: while the old process of a reload still runs the new one starts nothing, and takes over once it has stopped" in
-  `test/queue-planner.test.ts`
+  "Q17: the file is given up only once a write that takes too long has ended", "Q17: the file is given up only once
+  what takes a late start back has ended too", "Q17: what a write cut off by the end of the process left beside the
+  queue's files is gone once the next one has them", "Q17: of processes that ask at the same time one at most has the
+  file, and one of them comes to it" in `test/queue-store.test.ts`
+- "Q17: while the old process of a reload still runs the new one starts nothing, and takes over once it has stopped",
+  "Q17: the old process of a reload keeps the queue until its last write of the settings has ended, also past its stop"
+  in `test/queue-planner.test.ts`
+- "Q17: while another process has the queue, or nobody can say which one, no change goes through, of its settings neither,
+  also when they are not valid", "Q17: the process that has the queue changes its settings also while the queue itself
+  can't be read", "Q17: once it can be said who has the queue its settings can be changed again, without a press on Read
+  Again" in `test/queue-calls.test.ts`
+- "Q17: the settings' store is done only once its last write has ended, and changes nothing from then on" in
+  `test/queue-settings.test.ts`
 - "Q16 to Q22 over random presses, chats, room, unknown answers, …" in `test/queue-planner.properties.test.ts`
 
 ### Q18
@@ -64,7 +75,7 @@ Paseo's pages cut a long turn (200 entries or 512 KiB), so it is read back to it
 it, whose end is told as Paseo tells it (`continuesTurn`); a turn of more than `WATCH_LIMITS.pages` says *unclear*, never
 *interrupted*.
 A question, an archived and a deleted chat are told as such, and one the Claude accounts see to after a failed turn
-works on (`seesTo`).
+works on (`seesTo`, C17); once automatic switching is off nobody sees to it, and it needs its owner.
 What Paseo doesn't say, or not in time, changes nothing of an entry.
 A sight is written only on the entry it was made of: an older one never puts back a newer state.
 
@@ -82,6 +93,8 @@ A sight is written only on the entry it was made of: an older one never puts bac
   takes in the state it was made in" in `test/queue-watch.test.ts`
 - "Q18: the first turn that fails needs its owner, though the entry had begun to work, and holds none of the others",
   "Q18: a look that comes to its end late never puts a newer state of the entry back" in `test/queue-planner.test.ts`
+- "Q18: in the whole plugin a chat that waits for a Claude account needs its owner once automatic switching is off,
+  and waits again once it is on" in `test/queue.plugin.test.ts`
 
 ### Q19
 
@@ -131,6 +144,9 @@ chat of the queue is; the rest after a start goes on over the restart.
 Chats that go on over a reload are left alone; one whose turn a restart cut off is *interrupted* and holds its place, not
 the queue.
 Nothing tells it to go on but the owner's *Continue*, which reaches the chat once however often it is pressed.
+That it is about to is in the file first (`continued`); when that can't be written nothing is sent.
+A chat that a new process then finds at rest without an end all the same counts as interrupted once more: the next
+*Continue* reaches it again, and its owner is told again.
 While the queue is off, or its settings are not valid, it looks into a start that was cut off, and at the chats, once its
 owner looks (`look`): so its *Starting* ends there too, and *Skip* closes it.
 A chat of which Paseo says nothing for `UNREAD_MS` though it answers else is *unclear*, which its owner can close: nothing
@@ -138,15 +154,17 @@ that is unknown is a dead end.
 
 **Test:**
 
-- "Q20: after a restart nothing starts before Paseo has said how every chat is, and a turn cut off is interrupted", "Q20:
-  a chat that goes on over a reload of the plugin alone is left alone, and one whose turn ended meanwhile rests", "Q20: a
-  restart right after a start doesn't end the rest that follows it", "Q20: Continue tells an interrupted chat to go on,
-  once however often it is pressed, and nothing does it by itself", "Q20: a chat a restart interrupted is told as such
-  also when that couldn't be written at first", "Q20: a start the end of the process cut off is looked into first, holds
-  the queue, and Try Again brings it home", "Q20: a start that was cut off is looked into also while the queue is off or
-  its settings are not valid, once its owner looks", "Q20: a chat Paseo never says anything about, though it answers else, becomes
-  unclear for its owner and is no dead end", "Q20: a chat that works again takes its entry back, and one its owner stopped
-  or archived is his turn" in `test/queue-planner.test.ts`
+- "Q20: after a restart nothing starts before Paseo has said how every chat is, and a turn cut off is interrupted",
+  "Q20: a chat that goes on over a reload of the plugin alone is left alone, and one whose turn ended meanwhile
+  rests", "Q20: a restart right after a start doesn't end the rest that follows it", "Q20: Continue tells an
+  interrupted chat to go on, once however often it is pressed, and nothing does it by itself", "Q20: a chat
+  interrupted once more before it was noted that it goes on can be told to go on again", "Q20: Continue sends nothing
+  while it can't be noted that it does", "Q20: a chat a restart interrupted is told as such also when that couldn't be
+  written at first", "Q20: a start the end of the process cut off is looked into first, holds the queue, and Try Again
+  brings it home", "Q20: a start that was cut off is looked into also while the queue is off or its settings are not
+  valid, once its owner looks", "Q20: a chat Paseo never says anything about, though it answers else, becomes unclear
+  for its owner and is no dead end", "Q20: a chat that works again takes its entry back, and one its owner stopped or
+  archived is his turn" in `test/queue-planner.test.ts`
 - "Q20: in the whole plugin a start that was cut off makes no second chat and sends no second task, and neither a push nor
   a log line holds a title or a text" in `test/queue.plugin.test.ts`
 - "Q16 to Q22 over random presses, chats, room, unknown answers, …" in `test/queue-planner.properties.test.ts`
@@ -178,6 +196,9 @@ What stops the queue without an entry of its own (the setup, the gateway, the pr
 once an entry could start and it has lasted for `SETTLES_MS`, and once for as long as it lasts: until it is known to be
 over, not when one look can't say, and another cause that comes before that is no news.
 That is kept in memory alone, as the file may be what fails, so a new process of the plugin tells it once more.
+A queue its owner paused starts nothing anyway: while it is paused he is not told that it stands still, neither for such a
+reason nor for an entry, and what still stops it once it goes on is told then.
+While the queue can't be read, or another process has it, nobody knows whether it is paused, so that is told all the same.
 Settings that can't be read or are not valid are told only by a process that had read the queue before and last knew it
 to be on, as nobody else knows that it was; nothing else is told meanwhile, nor while the queue is off.
 A push that can't be sent is logged and not tried again.
@@ -186,13 +207,15 @@ A push and a log line name the project and the number of the entry, never its ti
 **Test:**
 
 - "Q22: an entry that waits for its owner is told after 2 and after 24 hours, once each, also over restarts", "Q22:
-  nothing is told that couldn't be noted, so it isn't told again with every look", "Q22: chats a restart interrupted are
-  told once, together, and only while they are", "Q22: chats one restart interrupted are told together also when Paseo
-  says of one later, or one had only begun", "Q22: chats a restart interrupted are told together though Paseo never says
-  how another one is", "Q22: no chat is counted in two pushes when noting that they are told fails", "Q22: settings that
-  become invalid while the queue runs are told once an entry could start, and then nothing beats", "Q22: that the queue
-  stands still is told once for as long as it does, whatever one look can't say, and anew after a restart", "Q22: a push that can't be sent is logged and not tried again, and neither
-  a push nor a log line holds a title or a text" in `test/queue-planner.test.ts`
+  nothing is told that couldn't be noted, so it isn't told again with every look", "Q22: chats a restart interrupted
+  are told once, together, and only while they are", "Q22: chats one restart interrupted are told together also when
+  Paseo says of one later, or one had only begun", "Q22: chats a restart interrupted are told together though Paseo
+  never says how another one is", "Q22: no chat is counted in two pushes when noting that they are told fails", "Q22:
+  settings that become invalid while the queue runs are told once an entry could start, and then nothing beats", "Q22:
+  that the queue stands still is told once for as long as it does, whatever one look can't say, and anew after a
+  restart", "Q22: a queue its owner paused isn't told to stand still; what still stops it once it goes on is told
+  then", "Q22: a push that can't be sent is logged and not tried again, and neither a push nor a log line holds a
+  title or a text" in `test/queue-planner.test.ts`
 - "Q7: what the owner was told of an entry stays with its state: once each, kept while nothing changed, gone with it",
   "Q7: that the owner is told of several entries is noted of all of them or of none" in `test/queue-rules.test.ts`
 - "Q20: in the whole plugin a start that was cut off makes no second chat and sends no second task, and neither a push nor

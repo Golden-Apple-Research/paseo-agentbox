@@ -616,6 +616,8 @@ The checks that follow a start (after a reset still to come, and the first round
 Whether an account has room for a chat that is to start (`roomForStart`) is asked of the account its open would give it
 now, by the same function as the open (`openingOf`, `accountAtOpen`): a moved project's, a chat's own after a move, or, with
 automatic switching on and that one at its limit, the one it goes on with.
+Paseo knows a new chat only once its first open is through, so the queue names the chat's model before it asks for the chat
+(`chatToCome`), and that open goes by the same model as the question.
 Room on any other account doesn't count.
 It has room by `hasRoom`, and only on fresh checks, the general one and the one with the chat's model: a check is made
 first when there is none from the last round, and one that failed, is missing or late, or was answered without the numbers
@@ -627,6 +629,9 @@ Asking moves nothing, notes no agent, logs no switch and tells nobody, and ends 
 A check it makes is one like any other: it is kept, and an agent that waited for that account goes on by it.
 Which agents this part sees to after a failed turn (`seesTo`) is told from the moment Paseo tells the plugin of the turn's
 end until the agent is moved on or left alone.
+One that waits for an account is seen to only while automatic switching is on, as nothing else has it go on; turned on
+again, it is seen to again.
+While the settings were not read that isn't known, and it counts as seen to.
 Who looks at the chat before that moment finds a failed turn that nobody sees to, and only his next look says better.
 
 **Test:**
@@ -642,3 +647,4 @@ Who looks at the chat before that moment finds a failed turn that nobody sees to
   nothing behind, over random settings, limits and moves", "C17: an agent whose turn failed is seen to while its account is
   checked and while it waits for one, and no longer once it is left alone", "C17: whether a gateway is set is not known
   before the settings were read, and no address is none"
+- "C17: a chat of the queue opens with the account that was found to have room for it" in `test/queue.plugin.test.ts`

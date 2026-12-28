@@ -4,6 +4,7 @@
 // test/queue-planner.properties.test.ts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { chmodSync } from "node:fs";
 import { BEAT_MS, REST_MS, SETTLES_MS, UNREAD_MS } from "../server/queue/planner";
 import { WRITE_LIMIT_MS } from "../server/queue/store";
 import { CONTINUE_PROMPT } from "../shared/claude-texts";
@@ -307,6 +308,45 @@ test("Q20: Continue tells an interrupted chat to go on, once however often it is
   assert.equal(told(), 1);
 });
 
+test("Q20: a chat interrupted once more before it was noted that it goes on can be told to go on again", async () => {
+  const on = await withEntries("a");
+  await on.passes(REST_MS);
+  await on.daemonDies();
+  await on.passes(2 * BEAT_MS);
+  assert.equal(on.pushes.length, 1);
+  const sent = () => on.chat(1).timeline as { item: { text?: string } }[];
+  const told = () => sent().filter(({ item }) => item.text === CONTINUE_PROMPT).length;
+  const goOn = () => on.run((planner) => planner.goOn(on.queue().revision, 1));
+  // Paseo delivers it, and the daemon ends before the plugin has its answer.
+  on.fates.push("comes", "comes", "cutAfter");
+  await goOn();
+  await on.daemonDies();
+  await on.passes(3 * BEAT_MS);
+  assert.deepEqual([on.line(), told(), on.pushes.length], [["1 needsYou interrupted"], 1, 2]);
+  assert.equal((await goOn())?.is, "saved");
+  assert.deepEqual([on.line(), told()], [["1 working"], 2]);
+  // Without a press nothing begins anew: the owner isn't told of one interruption at every restart.
+  await on.passes(REST_MS);
+  await on.daemonDies();
+  const { since } = on.entry(1)!;
+  on.restart();
+  await on.passes(BEAT_MS);
+  assert.deepEqual([on.line(), on.entry(1)?.since], [["1 needsYou interrupted"], since]);
+});
+
+test("Q20: Continue sends nothing while it can't be noted that it does", async () => {
+  const on = await withEntries("a");
+  await on.passes(REST_MS);
+  await on.daemonDies();
+  on.on.fates.push("fails");
+  on.calls.length = 0;
+  assert.equal((await on.run((planner) => planner.goOn(on.queue().revision, 1)))?.is, "unsaved");
+  assert.ok(!on.calls.includes("send"));
+  await on.passes(BEAT_MS);
+  assert.equal((await on.run((planner) => planner.goOn(on.queue().revision, 1)))?.is, "saved");
+  assert.deepEqual(on.line(), ["1 working"]);
+});
+
 test("Q20: a chat a restart interrupted is told as such also when that couldn't be written at first", async () => {
   const on = await withEntries("a");
   await on.passes(REST_MS);
@@ -493,7 +533,6 @@ test("Q21: a write that never answers in the middle of a start leaves no task se
 });
 
 test("Q21: a file that can't be read is left as it is, told, read again with each look, and the queue goes on with it", async () => {
-  const { chmodSync } = await import("node:fs");
   const on = await withEntries("a", "b");
   await on.press({ do: "edit", number: 2, waits: "none" });
   const text = on.on.text();
@@ -527,6 +566,21 @@ test("Q17: while the old process of a reload still runs the new one starts nothi
   assert.deepEqual(on.line(), ["1 working", "2 waiting"]);
   assert.equal((await on.status()).cause, null);
   assert.deepEqual(await old.planner.press(1, { do: "pause", paused: true }), { is: "stopped" });
+});
+
+test("Q17: the old process of a reload keeps the queue until its last write of the settings has ended, also past its stop", async () => {
+  const on = stage();
+  await on.quiet();
+  await on.add("a");
+  const old = on.beside();
+  const lands = on.settingsHang();
+  await on.stop(old);
+  await on.passes(BEAT_MS);
+  assert.equal((await on.status()).cause?.why, "elsewhere");
+  lands();
+  await on.passes(BEAT_MS);
+  assert.equal((await on.status()).cause, null);
+  assert.deepEqual(on.line(), ["1 working"]);
 });
 
 test("Q21: the stop ends a start under way and writes what is known of it; the next process finds out the rest", async () => {
@@ -720,6 +774,49 @@ test("Q22: that the queue stands still is told once for as long as it does, what
   on.world.gateway = false;
   await on.passes(3 * BEAT_MS);
   assert.equal(on.pushes.length, 2, "it ended, and began anew");
+});
+
+test("Q22: a queue its owner paused isn't told to stand still; what still stops it once it goes on is told then", async () => {
+  const on = stage();
+  await on.quiet();
+  await on.press({ do: "pause", paused: true });
+  await on.add("a");
+  Object.assign(on.world, { gateway: false, account: { answer: "unknown", why: "noGateway" } });
+  await on.passes(5 * BEAT_MS);
+  assert.deepEqual(on.pushes, []);
+  await on.press({ do: "pause", paused: false });
+  await on.passes(2 * BEAT_MS);
+  assert.deepEqual(on.pushes, ["Alpha: the queue has stopped"]);
+
+  // Its owner pauses it while a start is under way, which fails then.
+  const failed = stage();
+  await failed.quiet();
+  failed.host.creating.before = async () => {
+    await failed.planner.press(failed.queue().revision, { do: "pause", paused: true });
+    throw new Error("no");
+  };
+  await failed.add("a");
+  await failed.passes(3 * BEAT_MS);
+  assert.deepEqual([failed.entry(1)?.state, failed.queue().paused, failed.pushes], ["notStarted", true, []]);
+  await failed.press({ do: "pause", paused: false });
+  await failed.passes(BEAT_MS);
+  assert.deepEqual(failed.pushes, ["Alpha: the queue has stopped at entry 1"]);
+
+  // A new process that can't read the queue doesn't know that it is paused.
+  for (const why of ["unreadable", "elsewhere"] as const) {
+    const unknown = stage();
+    await unknown.quiet();
+    await unknown.press({ do: "pause", paused: true });
+    await unknown.add("a");
+    if (why === "elsewhere") unknown.beside();
+    else {
+      chmodSync(unknown.on.path, 0o644);
+      unknown.restart();
+    }
+    await unknown.passes(3 * BEAT_MS);
+    assert.equal((await unknown.status()).cause?.why, why);
+    assert.deepEqual(unknown.pushes, ["Alpha: the queue has stopped"], why);
+  }
 });
 
 test("Q22: a push that can't be sent is logged and not tried again, and neither a push nor a log line holds a title or a text", async () => {

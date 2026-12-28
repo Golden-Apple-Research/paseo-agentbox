@@ -26,7 +26,7 @@ import { checkFolder, readPrivateFile } from "../switchboard/private-file";
 import { storeError } from "../switchboard/texts";
 import { wallMs } from "../time";
 import { EMPTY, MAX_FILE_BYTES, parseQueue, queueText, type Entry, type Queue } from "./format";
-import { QueueHolder } from "./holder";
+import { QUEUE_FILES, QueueHolder } from "./holder";
 import {
   applyStart,
   applyStep,
@@ -39,8 +39,7 @@ import {
   type Step,
 } from "./rules";
 
-const FOLDER = "queue";
-const FILE = "queue.json";
+const { folder: FOLDER, queue: FILE } = QUEUE_FILES;
 /** How long a read of the file may take; one without an answer by then counts as failed. */
 export const READ_LIMIT_MS = 10_000;
 /** How long who asked waits for a write of the file. */
@@ -132,6 +131,12 @@ export class QueueStore {
     return this.#held;
   }
 
+  /** Why this process doesn't have the queue's file, as known now; null while it has it, also when it can't read it. */
+  get without(): "elsewhere" | "unreadable" | null {
+    if (this.#holder.held) return null;
+    return this.#held?.is === "unreadable" ? "unreadable" : "elsewhere";
+  }
+
   /** The queue once all asked for so far is done. */
   read(): Promise<Held> {
     return this.#turns.run(() => this.#known());
@@ -168,7 +173,8 @@ export class QueueStore {
   async close(): Promise<void> {
     this.#closed = true;
     await this.#turns.idle();
-    await this.#late;
+    // The end of one may begin the next: a start that landed late is taken back.
+    while (this.#late !== null) await this.#late;
     await this.#holder.release();
   }
 
