@@ -93,6 +93,7 @@ import {
   NO_SUCH_VOLUME,
   podmanEndProgramsArgv,
   mountsCa,
+  mountSources,
   PROGRAMS_END_MS,
   podmanContainerExistsArgv,
   podmanMountsArgv,
@@ -347,6 +348,12 @@ const historyTaken: Failed = {
   failure: "sharedHistoryName",
   reason: outside("another box's project folder has the project folder's chat history name"),
 };
+/** What a container of the box mounts could not be read, as an action's outcome. */
+const mountsNotRead: Failed = {
+  kind: "failed",
+  failure: "cannotStart",
+  reason: outside("the box's mounts could not be read"),
+};
 /** A container of the box's name is there already, as an action's outcome. */
 const nameTaken: Failed = { kind: "failed", failure: "nameTaken", reason: outside(BOX_NAME_TAKEN) };
 /** A start of a box that mounts a worktrees folder in its project folder (`worktreesInProject`), as an action's outcome. */
@@ -417,8 +424,6 @@ const portIsTaken = (ran: BoxOutcome | null): ran is Failed => ran?.kind === "fa
 /** Whether no container of the box with this record ever ran, so nobody knows its preview address yet. */
 const neverMade = (record: BoxRecord | null) => record === null || record.made === false;
 
-/** How a swap ended: the box has a container of its own (the new one, or the old one again), or none. */
-type Swapped = "there" | "gone";
 /** The proxy's CA for a box that is made now (`BuiltInBoxes.caSource`). */
 type CaSource =
   | { kind: "none" }
@@ -431,8 +436,11 @@ interface Thaw {
   goesOn: boolean;
 }
 
-/** The same as `oneContainer` leaves it: `withOld` with the new container there and the old one not yet removed. */
-type Left = Swapped | "withOld";
+/**
+ * How a swap ended: the box has a container of its own (the new one, or the old one again), or none; `withOld` with the
+ * new container there and the old one not yet removed.
+ */
+type Left = "there" | "gone" | "withOld";
 
 export class BuiltInBoxes {
   /**
@@ -443,7 +451,7 @@ export class BuiltInBoxes {
   /** The boxes whose container a *Set Up Again* of this plugin swaps now: `settle` leaves their note to it. */
   private readonly swapping = new Set<string>();
   /** The `settle` under way of each box, joined by whoever comes next. */
-  private readonly settling = new Map<string, Promise<Swapped | BoxOutcome | null>>();
+  private readonly settling = new Map<string, Promise<Left | BoxOutcome | null>>();
   /** The boxes whose removed homes the plugin's start removes the rest of (`clearRemoved`). */
   private readonly clearing = new Map<string, Promise<void>>();
 
@@ -910,6 +918,7 @@ export class BuiltInBoxes {
     choice: HomeChoice | null,
     lease: BoxLease,
   ): Promise<BoxOutcome> {
+    const { data } = this.options;
     const homesProblem = await this.boxHomesProblem();
     if (homesProblem !== null) return homesProblem;
     let project: string | null = null;
@@ -940,8 +949,13 @@ export class BuiltInBoxes {
     }
     // A *Set Up Again* cut off comes to its end first: no new box while the old one can come back (B30).
     const settled = own.record === null ? null : await this.settle(name, left);
-    if (settled === "there") return done();
+    // What vouches for the box, its note, goes last: a creation cut off here leaves a box to start, or the note.
+    if (settled === "there") await this.boxRan(name);
+    if (settled === "there" || settled === "gone") await data.remove(this.swapPath(name)).catch(() => undefined);
+    if (settled === "there" || settled === "withOld") return done();
     if (settled !== null && settled !== "gone") return settled;
+    const there = own.record === null || neverMade(own.record) ? null : await this.thereAlready(own.record, name, left);
+    if (there !== null) return there;
     // A dialog from before the home became this project's: its box would not begin empty.
     if (this.boxMode && choice === "setAside" && own.record !== null && (await exists(this.homePath(name))))
       return {
@@ -969,6 +983,71 @@ export class BuiltInBoxes {
     } finally {
       rest.release();
     }
+  }
+
+  /**
+   * How a creation of the box `name` of `record` ends that meets its container with no swap to end, done with the box
+   * there; null when there is none. Either it has the box's name and no run is left to look after (`RUN_FILE`): what
+   * ended a cut-off before was itself cut off with only the box's mark still there. Or it lies put aside: Podman went on
+   * with that alone and did it only after the plugin's next start had looked; it may run and hold the box's ports, and
+   * the box list has no box then. Both only when it is this box's (`isOwn`).
+   */
+  private async thereAlready(record: BoxRecord, name: string, left: Deadline): Promise<BoxOutcome | null> {
+    const now = await this.containers(name, left);
+    if ("kind" in now) return now;
+    if (now.box === null) {
+      const back = now.aside === null ? "notOwn" : await this.bringBack(record, name, left);
+      return back === "notOwn" ? null : (back ?? done());
+    }
+    if (await exists(this.runPath(name))) return null;
+    const own = await this.isOwn("box", record, name, left);
+    if (typeof own !== "boolean") return own;
+    return own ? done() : null;
+  }
+
+  /**
+   * Gives the container put aside under the name of the box `name` the box's own name again when it is the box's of
+   * `record` (`isOwn`), looked at right before: null once it has it. `notOwn` for another project's, which stays where it
+   * is, with a log line; else how the job ends, and it stays there too.
+   */
+  private async bringBack(record: BoxRecord, name: string, left: Deadline): Promise<BoxOutcome | "notOwn" | null> {
+    const own = await this.isOwn("aside", record, name, left);
+    if (typeof own !== "boolean") return own;
+    if (own) return this.step("bringBack", podmanRenameArgv(name, "back"), left);
+    this.options.log(
+      logLine`box ${outside(name)}: the container put aside under its name stays, as it mounts another project folder or home`,
+    );
+    return "notOwn";
+  }
+
+  /**
+   * Whether the box `name`'s container, or the one put aside, is the box's of `record`, by what Podman says it mounts:
+   * the record's project folder and the box's home, in box mode also the one it had outside it. Its name and label say
+   * only how the box is called, as another project's of that name was (B29). Else how a job ends that has to know.
+   */
+  private async isOwn(
+    which: "box" | "aside",
+    { project }: BoxRecord,
+    name: string,
+    left: Deadline,
+  ): Promise<boolean | BoxOutcome> {
+    const printed = await this.mounts(which, name, left);
+    if (typeof printed !== "string") return printed;
+    const mounts = mountSources(printed);
+    if (mounts === null) return mountsNotRead;
+    const home = mounts.get(BOX_HOME) ?? null;
+    const homes = [this.homePath(name), this.oldHomePath(name)];
+    if (home === null || !(await Promise.all(homes.map((own) => sameFolder(home, own)))).includes(true)) return false;
+    return project === null || sameFolder(mounts.get(project) ?? null, project);
+  }
+
+  /** What Podman prints of the mounts of the box `name`'s container, or the one put aside; else how a job ends that has to know. */
+  private async mounts(which: "box" | "aside", name: string, left: Deadline): Promise<string | BoxOutcome> {
+    if (left.passed) return timedOut(left);
+    const limits = { ...STEP_LIMITS, timeoutMs: left.limit(left.ms) };
+    const printed = await this.options.command.podman(podmanMountsArgv(name, which), limits);
+    if (!printed.ok) return failedRun(printed);
+    return printed.code === 0 ? printed.stdout : refused("look", printed);
   }
 
   /**
@@ -1819,7 +1898,7 @@ export class BuiltInBoxes {
    * Up Again* of this plugin has it in hand. The box's mark changes with it, unless a creation has marked the box, which
    * ends the mark itself. Never throws.
    */
-  private settle(name: string, left: Deadline): Promise<Swapped | BoxOutcome | null> {
+  private settle(name: string, left: Deadline): Promise<Left | BoxOutcome | null> {
     const underWay = this.settling.get(name);
     if (underWay !== undefined) return underWay;
     if (this.swapping.has(name)) return Promise.resolve(null);
@@ -1834,7 +1913,8 @@ export class BuiltInBoxes {
   /**
    * Ends the swap `swap` of the box `name` (`oneContainer`), says so in its note (`keepNow`), then ends its mark
    * (`missing` where no container is left, or none could be brought back) and then removes the note, which stays when
-   * Podman did not do its part. `own`: the mark is this swap's; else one of a live process is a creation's and stays.
+   * Podman did not do its part. `own`: the mark is this swap's; else one of a live process is a creation's and stays,
+   * and so does the note, which that creation removes (`make`).
    * Never throws.
    */
   private async endSwap(
@@ -1843,7 +1923,7 @@ export class BuiltInBoxes {
     left: Deadline,
     own: boolean,
     missing: MissingMark = CREATE_MISSING,
-  ): Promise<Swapped | BoxOutcome> {
+  ): Promise<Left | BoxOutcome> {
     const state = boxStateFolder(this.options.data, name);
     let ended = await this.oneContainer(name, swap, left).catch((error: unknown): Failed => ({
       kind: "failed",
@@ -1853,15 +1933,17 @@ export class BuiltInBoxes {
     // The container that is back may be one a refused run left, which never ran; a new one did.
     if (typeof ended === "string" && ended !== "gone" && (swap.done || !swap.there)) await this.keepsPort(name);
     if (typeof ended === "string" && !swap.done) ended = (await this.keepNow(name, swap)) ?? ended;
-    if (own || (await creationMark(state)) !== "running") {
+    const creates = !own && (await creationMark(state)) === "running";
+    if (!creates) {
       if (ended === "there" || ended === "withOld") await boxRuns(state);
       // Once the new container ran, a failure only leaves the old one lying there.
       else if (ended === "gone" || !swap.done) await markMissing(state, missing);
     }
-    // A note that stays says that nothing is to be undone (`keepNow`): the next start only looks again.
-    if (ended === "there" || ended === "gone")
+    // A note that stays says that nothing is to be undone (`keepNow`): the next start only looks again. The creation that
+    // has the box marked may not have come to its look yet, and without the note it would take the box for a missing one.
+    if (!creates && (ended === "there" || ended === "gone"))
       await this.options.data.remove(this.swapPath(name)).catch(() => undefined);
-    return ended === "withOld" ? "there" : ended;
+    return ended;
   }
 
   /**
@@ -1903,6 +1985,10 @@ export class BuiltInBoxes {
     // Until the old container is put aside, the one of the box's name is the old one.
     const isNew = now.aside !== null || !swap.there;
     if (swap.done || (isNew && now.box === "running")) {
+      // Said before the old one goes, as only that one tells the new one from it: a cut in between would take the new one
+      // for the old and its home, the swap's copy, away from it.
+      const kept = swap.done ? null : await this.keepNow(name, swap);
+      if (kept !== null) return kept;
       const rm = now.aside === null ? null : await this.step("rm", podmanRmArgv(name, "aside"), left);
       if (now.box === null) return rm ?? "gone";
       if (rm !== null) log(logLine`box ${outside(name)}: the old container stays for now, as it could not be removed`);
@@ -1928,12 +2014,19 @@ export class BuiltInBoxes {
     const record = await this.record(name);
     if (record !== null && swap.worktrees !== undefined && record.worktrees !== swap.worktrees)
       await this.writeRecord(name, { ...record, worktrees: swap.worktrees });
-    if (now.aside !== null) {
-      const back = await this.step("bringBack", podmanRenameArgv(name, "back"), left);
-      if (back !== null) return back;
+    let old = now.aside;
+    if (old !== null) {
+      // The note vouches for the container its swap put aside, once none lay there; for a box that had none it knows none.
+      const back = swap.there
+        ? await this.step("bringBack", podmanRenameArgv(name, "back"), left)
+        : record === null
+          ? "notOwn"
+          : await this.bringBack(record, name, left);
+      if (back === "notOwn") old = null;
+      else if (back !== null) return back;
     }
-    const gone = now.aside === null && (isNew || now.box === null);
-    if (!gone && swap.running && (now.aside ?? now.box) !== "running") {
+    const gone = old === null && (isNew || now.box === null);
+    if (!gone && swap.running && (old ?? now.box) !== "running") {
       const started = await this.startContainer(name, left);
       networkRenewed(boxStateFolder(data, name));
       if (started !== null) log(logLine`box ${outside(name)}: the old container is back, but did not start`);
@@ -2597,14 +2690,10 @@ export class BuiltInBoxes {
 
   /** `noCa` when the box `name`'s container has the proxy's CA, null when it has none; else why that is not known. */
   private async keepsCa(name: string, left: Deadline): Promise<BoxOutcome | null> {
-    if (left.passed) return timedOut(left);
-    const limits = { ...STEP_LIMITS, timeoutMs: left.limit(left.ms) };
-    const mounts = await this.options.command.podman(podmanMountsArgv(name), limits);
-    if (!mounts.ok) return failedRun(mounts);
-    if (mounts.code !== 0) return refused("look", mounts);
-    const has = mountsCa(mounts.stdout);
-    if (has === null)
-      return { kind: "failed", failure: "cannotStart", reason: outside("the box's mounts could not be read") };
+    const printed = await this.mounts("box", name, left);
+    if (typeof printed !== "string") return printed;
+    const has = mountsCa(printed);
+    if (has === null) return mountsNotRead;
     return has ? noCa : null;
   }
 
