@@ -35,6 +35,7 @@ const { projectId, model, mode } = ORDER;
 const settings = (over: object = {}): Facts["settings"] => ({
   is: "read",
   values: queueSettingsSchema.parse({ on: true, projectId, model, mode, ...over }),
+  revision: "1",
 });
 const held = (of: Queue, unsaved = false) => ({ is: "read", queue: of, unsaved }) as Facts["held"];
 
@@ -43,9 +44,11 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
   settings: settings(),
   held: held(queue(add("a"))),
   projects: [{ id: projectId, name: "Alpha", folder: ORDER.folder }],
+  projectsBefore: null,
   gateway: true,
   chats: new Map(),
   measured: ROOM,
+  setup: null,
   restsUntil: null,
   now: NOW,
   ...over,

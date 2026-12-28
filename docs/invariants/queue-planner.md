@@ -3,11 +3,11 @@
 Code: `server/queue/planner.ts` (`QueuePlanner`: when it looks, what it starts, what it tells),
 `server/queue/holder.ts` (`QueueHolder`: which process has the file), `server/queue/watch.ts` (`QueueWatch`: how a chat
 is), `server/queue/status.ts` (all there is to show), `server/queue/pushes.ts` (the words of a push),
-`shared/queue-settings.ts` (the settings document)
+`shared/queue-settings.ts` (what the owner sets)
 
 Joins the [queue of tasks](queue.md) and the [room](queue-room.md) and hangs them into the plugin.
-There is no screen for it yet, and no RPC: an entry gets into the file, and the queue is turned on, only from within the
-plugin.
+In the plugin an entry gets into the file, and the queue is turned on, only by the calls of [its tab](queue-tab.md); Paseo's
+own file requests, open to the daemon's owner, go past it ([Security](../security.md#queue-of-tasks)).
 It is in `test/queue-planner.test.ts`, on a manual clock with a store on a real folder and the fake Paseo host;
 `test/queue-planner.properties.test.ts` checks Q16 to Q22 together over random presses, settings, chats, room, calls and
 writes that fail, hang or are cut off, restarts and reloads; `test/queue.plugin.test.ts` has the whole plugin.
@@ -97,6 +97,8 @@ Where its start would take new IDs and with them the settings of now, it says wh
 no longer has the project or didn't say.
 What isn't known is told as not known, never as room, never as full and never as nothing in the way, and with it whether
 waiting alone can change that: an account whose gateway leaves out the numbers of a limit stays unknown for good.
+A queue that goes quiet asks Paseo nothing any more; that is no missing answer: its project keeps its name, and nothing is
+decided by what Paseo said before.
 
 **Test:**
 
@@ -104,7 +106,8 @@ waiting alone can change that: an account whose gateway leaves out the numbers o
   passed", "Q19: off or outside box mode it reads nothing, asks nobody and has no timer",
   "Q19: turned off or emptied it goes quiet, and on again it goes on", "Q19: each question without room, or without an
   answer, holds the start up and says so, and the next look goes on", "Q19: an emptied queue no longer
-  tells what Paseo said of its projects before, and a look at it asks anew", "Q19: what changes while the slow questions are
+  tells what Paseo said of its projects before, and a look at it asks anew", "Q19: a queue that goes quiet keeps its
+  project's name and says of nothing that it isn't known, until Paseo doesn't answer", "Q19: what changes while the slow questions are
   asked holds the start: the settings, a pause, the host's memory", "Q19: settings changed while the start is being
   written take it back before Paseo is asked", "Q19: Try Again is held by a pause and by missing room, asked anew, and not
   by the rest after a start", "Q19: Try Again that can't be made says what is missing or not known, and never that the queue

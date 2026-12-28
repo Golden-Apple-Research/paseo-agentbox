@@ -94,10 +94,11 @@
 
 ## Queue of tasks
 
-The plugin can start chats for a list of tasks one after another. There is no screen for it yet, so nothing can be put
-into the list or turned on in the app; what follows holds once there is.
+The plugin can start chats for a list of tasks one after another, set in the [*Queue* tab](reference.md#the-queue-tab).
 
 - It runs in box mode alone.
+- Who signs in to Paseo through a plugin can neither see nor change the queue, whatever the account may do:
+  Paseo tells such a call apart from an app's ([Security](security.md#queue-of-tasks)).
 - It starts Claude chats only, as the plugin knows no limits of another provider.
 - It holds starts back; it ends nothing. Room is what is free at the moment of a start: chats at work may need more memory
   together later, and one started by hand between the count and the start makes one more than the limit.
