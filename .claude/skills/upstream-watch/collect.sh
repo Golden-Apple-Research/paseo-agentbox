@@ -146,11 +146,12 @@ paseo_side() {
   diff_to paseo "$from" "$newest" paseo-caller-labels.diff packages/server/src/server/agent/agent-caller-policy.ts \
     packages/server/src/server/agent/create-agent/intent.ts packages/server/src/server/session.ts || return 1
   diff_to paseo "$from" "$newest" paseo-agent-lifecycle.diff packages/server/src/server/agent/agent-manager.ts \
-    packages/server/src/server/agent/timeline-projection.ts \
+    packages/server/src/server/agent/timeline-projection.ts packages/server/src/server/agent/timeline \
     packages/server/src/server/agent/agent-run-state.ts packages/server/src/server/agent/agent-prompt.ts \
     packages/server/src/server/agent/background-work     packages/server/src/server/agent/providers/claude/runtime-safety.ts || return 1
   diff_to paseo "$from" "$newest" paseo-receipts.diff packages/server/src/server/creation \
     packages/server/src/server/message-receipts packages/server/src/server/agent/agent-messages \
+    packages/server/src/server/receipt-lifecycle.ts \
     packages/client/src/creation || return 1
   diff_to paseo "$from" "$newest" paseo-model-ref.diff packages/server/src/server/agent/mcp-shared.ts \
     packages/server/src/server/agent/create-agent/create.ts || return 1
@@ -189,9 +190,9 @@ paseo_side() {
     packages/protocol/src/provider-config.ts packages/server/src/server/agent/provider-registry.ts \
     packages/server/src/server/agent/provider-launch-config.ts plugins/antigravity-provider plugins/fx-provider \
     plugins/goose-provider plugins/hermes-provider plugins/hoplite-provider plugins/muse-provider plugins/mistral-vibe-provider \
-    plugins/opencode-go-usage-source plugins/omp-usage-source || return 1
-  diff_to paseo "$from" "$newest" paseo-app-rights.diff packages/server/src/server/session-admission-auth.ts \
-    packages/server/src/server/daemon-state-guard.ts packages/server/src/server/authorization/index.ts || return 1
+    plugins/opencode-go-usage-source plugins/omp-usage-source plugins/codex-usage-source || return 1
+  diff_to paseo "$from" "$newest" paseo-app-rights.diff packages/server/src/server/access \
+    packages/server/src/server/daemon-state-guard.ts packages/server/src/server/authorization || return 1
   diff_to paseo "$from" "$newest" paseo-start-env.diff packages/server/src/server/agent/providers/claude/agent.ts \
     packages/server/src/server/agent/providers/claude/query.ts \
     packages/server/src/server/agent/provider-launch-config.ts packages/server/src/server/agent/agent-manager.ts \

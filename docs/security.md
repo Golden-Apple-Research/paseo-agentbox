@@ -41,7 +41,8 @@ nowhere, so they stay until the next *Store*.
 A test logs in at the Infisical URL typed beside the secret, or, for new credentials of a connected host, at the saved
 one, which the row names: check it before you press. Plain `http://` is refused there but for `localhost`.
 
-Every connected app can change the Infisical URL and the paths of credential files in the settings. What it gets by that:
+Every [connected app](#who-may-call-the-plugin) can change the Infisical URL and the paths of credential files in the
+settings. What it gets by that:
 
 - **The pair stored in the app: nothing.** It counts only for the Infisical it was entered for (scheme, host and port).
   With another address set, no login and no test sends it; the app asks to enter both again. Changed back, it works again.
@@ -58,6 +59,39 @@ Every connected app can change the Infisical URL and the paths of credential fil
   the proxy URL hands its agent the new address together with its session token, so the server there sees the token and
   the agent's requests. The token reaches the project's assigned services until it expires or is revoked.
 
+## Who may call the plugin
+
+From 0.23.0 on Paseo knows accounts, each with permissions of its own. The plugin grants nobody anything there: it
+declares no permission on any of its calls, so Paseo asks for `daemon.manage` for each (invariant P8), and so it does
+for the plugin's settings.
+
+| Who | What he gets of the plugin |
+| --- | --- |
+| An account with `daemon.manage` (the owner's app has it) | All of it: every tab, every setting and every call. |
+| An account without it, a guest's or a script's | None of the plugin's calls, so its tabs and settings show and change nothing: Paseo refuses each before the plugin hears of it (`access_denied`). What Paseo itself opens with less is below. |
+| Paseo itself, for a hook | The hook's answer. The plugin hears the account and the agent behind it where Paseo names them (invariant P7). |
+| An agent over the Messages listener | What its badge allows ([Messages listener](#messages-listener)); Paseo's accounts play no part there. |
+
+"A connected app" in these docs is one whose account has `daemon.manage`. An account without it meets the plugin's work
+only where Paseo asks for less (as of 0.23.0):
+
+- **`daemon.read`: Paseo's usage list**, which the plugin feeds. It names each Claude account of the host and which one
+  is active, how full its windows are, when they reset, when its token ends and why its last check failed, also to an
+  account held to some projects. Asking for it may have the plugin check the accounts through the gateway. No token is
+  in it.
+- **`workspace.read`: the plugin's notifications**; an account held to some projects gets only those that open a chat or a
+  workspace of them.
+- **`workspace.write`: a start in a project** (an agent, a terminal, a service). It runs in the box with a session like
+  any other there: the plugin's hooks look at the start, not at who asked for it. In box mode *Fetch*, *Pull*, *Push* and
+  *Sync* run in the project's box with a session of their own too ([Box mode: Paseo's own Git](#box-mode-paseos-own-git)).
+
+Every handler works through the plugin's own client of Paseo (`server.paseo`, the service account `plugin:agentbox`),
+never through the one Paseo hands it for the call, which has the caller's permissions and ends with the call (invariant
+P6). This holds for all of them alike: the sessions, the boxes and their files, the Claude accounts, the messages and
+their settings. Each reads or changes what is the host's, not one project's, or starts work that goes on after the
+call. So an account with `daemon.manage` that Paseo limits to some projects reaches the others through the plugin. It
+gains nothing by that: with `daemon.manage` it may install a plugin of its own.
+
 ## Settings that name an address or a file
 
 Every connected app can change every setting. So one that names an address or a file of the host leads to nothing the app
@@ -66,12 +100,19 @@ the one they were entered for, and of a file a setting names nothing but what th
 is what every connected app reaches anyway: it can open a terminal in a project, which gets a session, read the project's
 chats and write to its agents. So a changed address counts at once and needs no confirmation on the host.
 
-Paseo itself gives a connected app more than any setting here. To Paseo every app that got in is the daemon's owner (as of
-0.22.4): its file requests read each file the daemon's user can read but a few of Paseo's own, so also the files that hold
-the stored client ID and secret. The plugin can't close that. Give the daemon's password only to devices you would give
-the daemon's user, and set the identity's [trusted IPs](hardening.md#simple-host-identity).
-The plugin's own calls to Paseo have the plugin's rights, whichever app's click began them; a later Paseo that knows
-accounts with fewer rights lets only those with `daemon.manage` call the plugin (the nightlies of 0.22.5 do).
+Paseo itself gives more than any setting here, with its file requests (as of 0.23.0), and the plugin can't close that:
+
+- **An account with `daemon.manage` and `access.manage`** reads each file the daemon's user can read but a few of Paseo's
+  own, so also the files that hold the stored client ID and secret.
+- **Every other account with `workspace.read`** is kept out of Paseo's home alone, and there not out of what users put in
+  it: uploads and attachments, plans, worktrees and the folders of workspaces without a project. Outside that home it
+  reads each file the daemon's user can read, so also a client ID and secret in files you manage yourself; with
+  `workspace.write` it writes them too. Only an account held to some projects stays in those. An invitation can't do
+  that: a plugin that lets accounts in can, or a limit set on one session.
+
+The daemon's password makes a device the owner: give it, and an account with `workspace.read` or more, only to those you
+would give the daemon's user. Enter the pair in the app instead of naming files, and set the identity's
+[trusted IPs](hardening.md#simple-host-identity).
 
 A changed address stays after the app that changed it is gone. When an app should no longer have had access, look at the
 addresses in the *Agent Vault*, *Claude accounts* and *Messages* tabs too, revoke the sessions, and replace the client
@@ -672,7 +713,8 @@ holds the files and programs, the filter the rest:
 - **Pull, push and fetch** never run here. The wrapper hands them, with their folder and arguments, to the plugin
   (`server/app-git.ts`) over a Unix socket in the daemon's own `TMPDIR` (mode 700), which no box mounts, and the plugin
   runs them in the project's box through its own starter:
-  - Only the forms Paseo uses run (`server/app-git-form.ts`), their arguments built anew; anything else is refused.
+  - Only the forms Paseo uses run (`server/app-git-form.ts`), their arguments built anew; anything else is refused. A
+    force push is one of them only with a lease on the branch it pushes, so it replaces nothing but what the app saw.
   - The project is the one whose folder, or whose worktrees folder, holds the working folder with its links resolved.
     What `.git` says never counts, so a `gitdir:` into another project reaches neither its box nor its session.
   - Hooks, credential helpers and `core.sshCommand` of the repository run in the box, as they do for an agent there.
@@ -685,8 +727,8 @@ holds the files and programs, the filter the rest:
 - A connected app holds a subscription to the plugin open (`client/connected.ts`). It carries no data and only gives the
   plugin Paseo's calls after a restart; which workspace gets a session is decided for each call as before.
 - **Paseo's background fetch** (every 3 minutes, `fetch --dry-run --porcelain`, which no setting turns off) goes the same
-  way, but the plugin really fetches at most every 15 minutes per repository, only while the box runs and only with a
-  remote `origin`; after failures the pause doubles, up to an hour; a fetch the box refuses because it is being set up
+  way, but the plugin really fetches each remote of a repository at most every 15 minutes, only while the box runs and only
+  a remote the repository has; after failures the pause doubles, up to an hour; a fetch the box refuses because it is being set up
   again, restarted, stopped or deleted counts as no failure. Paseo always hears "nothing new", also when
   the fetch failed (the log says so once), so no text from a box reaches Paseo's plan of refs. The app's ahead and
   behind are therefore up to about 18 minutes old. The starter refuses Git older than 2.41, whose fetch Paseo runs in
@@ -862,8 +904,8 @@ What it does not close:
   daemon, as the boxes' user, may write, and Paseo takes it while it runs: a command without the guard runs on the
   host again for a draft list until the next start refuses it. A box itself does not see the file, nor the neutral
   start file in the plugin's data folder.
-- Paseo's usage sources for OpenCode Go and omp, which call `opencode` and `omp` by name on the daemon's `PATH`
-  whatever the provider's switch ([Limits](limits.md#boxes-what-paseo-runs-on-the-host)).
+- Paseo's usage sources for OpenCode Go, omp and Codex, which call `opencode`, `omp` and `codex` by name on the daemon's
+  `PATH` whatever the provider's switch ([Limits](limits.md#boxes-what-paseo-runs-on-the-host)).
 - A Paseo version that runs a `portScript`, a terminal or a worktree command from a place that does not name it as
   such. The patch fits only when its anchors fit exactly; the box mode tests run it against the devDependency's Paseo,
   and the upstream watch reads each new version's changes to those files.
