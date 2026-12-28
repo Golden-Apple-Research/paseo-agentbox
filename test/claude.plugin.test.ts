@@ -765,10 +765,10 @@ test("with the timed checks off, an account checked long ago is checked again be
 /** How often the gateway was asked for `name` since `gateway.seen` was emptied. */
 const askedOf = (name: string) => gateway.seen.filter((s) => s.path.includes(`/account/${name}/`)).length;
 
-/** An answer at the 5-hour limit whose reset comes `minutes` after `at`. */
+/** An answer at the 5-hour limit whose reset comes `minutes` after `at`, less the part of a second a reset can't name. */
 function fullFor(minutes: number, at: number) {
   const answer = usage(1, 0.3, 429, at);
-  answer.headers!["anthropic-ratelimit-unified-5h-reset"] = String(Math.round((at + minutes * MINUTE) / 1000));
+  answer.headers!["anthropic-ratelimit-unified-5h-reset"] = String(Math.floor((at + minutes * MINUTE) / 1000));
   return answer;
 }
 
@@ -3466,6 +3466,50 @@ test("C5: a waiting agent does not go on within 30 minutes on the account it was
   assert.deepEqual({ waiting }, { waiting: 1 }, logs.join("\n"));
 });
 
+test("C5: Recent switches never says that a waiting agent left an account it wasn't on and that has room", async () => {
+  for (const [how, b, goesOnWith] of [
+    ["the one it stopped on has room again", usage(0.1, 0.1), "b"],
+    ["another one has more room", usage(0.9, 0.1), "c"],
+  ] as const) {
+    const run = start({ autoSwitch: true, accounts: THREE });
+    const { h } = run;
+    gateway.answers = { a: usage(0.1, 0.1), b: usage(0.1, 0.1), c: usage(1, 0.6, 429, wallOf(run)) };
+    await h.rpc("agentbox.claude.check", {});
+    await h.runHook("agent.open.before", { request: claudeOpen() });
+    gateway.answers.a = usage(1, 0.7, 429, wallOf(run));
+    await h.runHook("agent.turn.after", failedTurn());
+    await moveRecorded(h);
+    assert.deepEqual([await opensOn(h), await opensOn(h, "agent-2")], ["b", "b"], how);
+    run.clock.advance(10 * MINUTE);
+    gateway.answers.b = usage(1, 0.9, 429, wallOf(run));
+    gateway.answers.a = usage(0.1, 0.1, 200, wallOf(run));
+    await h.rpc("agentbox.claude.check", {});
+    await h.runHook("agent.turn.after", failedTurn());
+    // The project goes back to a, which agent-1 left 10 minutes ago, so it doesn't go on there.
+    await h.runHook("agent.turn.after", failedTurn("agent-2"));
+    await moveRecorded(h, 2);
+    const sent = h.sent.length;
+    run.clock.advance(2 * MINUTE);
+    gateway.answers.b = b;
+    if (goesOnWith === "c") gateway.answers.c = usage(0.1, 0.1);
+    await h.rpc("agentbox.claude.check", {});
+    await until(
+      async () => h.sent.length > sent && (await h.rpc("agentbox.claude.status", {})).waiting.length === 0,
+      `${how}: it goes on`,
+    );
+    const { switches } = await h.rpc("agentbox.claude.status", {});
+    const got = await opensOn(h);
+    await run.stop();
+    const own = switches.filter((s: { agentId: string }) => s.agentId === "agent-1");
+    assert.equal(got, goesOnWith, how);
+    assert.deepEqual(
+      own.map((s: { from: string; to: string }) => [s.from, s.to]),
+      [...(goesOnWith === "c" ? [["b", "c"]] : []), ["a", "b"]],
+      how,
+    );
+  }
+});
+
 test("with switching off, an agent still on the account its project left is told to open again, not to choose an account", async () => {
   const run = start({ autoSwitch: true });
   const { h } = run;
@@ -3532,5 +3576,172 @@ test("C5: a waiting agent moved alone and closed does not go on within 30 minute
   assert.deepEqual(
     { waited, waiting: st.waiting.length, sent: h.sent.length - sent },
     { waited: 1, waiting: 1, sent: 0 },
+  );
+});
+
+/** agent-1 left a with its project 5 minutes ago and waits on b, at its limit now; a has room again. */
+async function waitsOnB(over: Partial<ClaudeSettings>) {
+  const run = start({ autoSwitch: true, ...over });
+  const { h } = run;
+  await h.rpc("agentbox.claude.check", {});
+  await h.runHook("agent.open.before", { request: claudeOpen() });
+  gateway.answers.a = usage(1, 0.7, 429, wallOf(run));
+  await h.runHook("agent.turn.after", failedTurn());
+  await moveRecorded(h);
+  assert.equal(await opensOn(h), "b");
+  run.clock.advance(5 * MINUTE);
+  gateway.answers.b = usage(1, 0.9, 429, wallOf(run));
+  gateway.answers.a = usage(0.1, 0.1, 200, wallOf(run));
+  await h.runHook("agent.turn.after", failedTurn());
+  await h.rpc("agentbox.claude.check", {});
+  assert.equal((await h.rpc("agentbox.claude.status", {})).waiting.length, 1, "it waits: a was left 5 minutes ago");
+  return run;
+}
+
+test("C5: a waiting agent goes on at once when the user's change ends its project's move, also where the first account stays the same", async () => {
+  // Its own account, the active one too: taking it away leaves the first account as it was.
+  const run = await waitsOnB({ projectAccounts: { "prj-a": "a" } });
+  const sent = run.h.sent.length;
+  await changeSettings(run, { projectAccounts: {} });
+  await until(() => run.h.sent.length > sent, "it goes on, with no check and no time passing");
+  const { places, waiting } = await run.h.rpc("agentbox.claude.status", {});
+  await run.stop();
+  assert.deepEqual({ places, waiting }, { places: [], waiting: [] });
+});
+
+test("C5: a waiting agent moved alone goes on at once when the user's change ends its own move, also where the first account stays the same", async () => {
+  const run = start({ autoSwitch: true, projectAccounts: { "prj-a": "a" } });
+  const { h } = run;
+  await movedAlone(run);
+  run.clock.advance(5 * MINUTE);
+  gateway.answers.b = usage(1, 0.9, 429, wallOf(run));
+  delete gateway.modelAnswers[`a ${FABLE}`];
+  gateway.answers.a = usage(0.1, 0.1, 200, wallOf(run));
+  await h.runHook("agent.turn.after", failedTurn());
+  await h.rpc("agentbox.claude.check", {});
+  assert.equal((await h.rpc("agentbox.claude.status", {})).waiting.length, 1, "it waits: a was left 5 minutes ago");
+  const sent = h.sent.length;
+  await changeSettings(run, { projectAccounts: {} });
+  await until(() => h.sent.length > sent, "it goes on, with no time passing");
+  await run.stop();
+});
+
+test("C5: a change of the settings that ends no move leaves a waiting agent off the account it left in the last 30 minutes", async () => {
+  const run = await waitsOnB({ projectAccounts: { "prj-a": "a" } });
+  const sent = run.h.sent.length;
+  await changeSettings(run, { projectAccounts: { "prj-a": "a", "prj-b": "b" } });
+  await waitAsLongAgain(300, { atLeastMs: 500 });
+  const { places, waiting } = await run.h.rpc("agentbox.claude.status", {});
+  await run.stop();
+  assert.deepEqual([places.length, waiting.length, run.h.sent.length - sent], [1, 1, 0]);
+});
+
+/** agent-1 stopped on a, at its limit as b is, where agent-2 moved the project; then a has room and b answers `then`. */
+async function newOneFails(then: Answer, reloadFails = false) {
+  const run = start({ autoSwitch: true });
+  const { h } = run;
+  await h.rpc("agentbox.claude.check", {});
+  for (const id of ["agent-1", "agent-2"])
+    await h.runHook("agent.open.before", { request: claudeOpen({ agentId: id }) });
+  gateway.answers.a = usage(1, 0.7, 429, wallOf(run));
+  await h.runHook("agent.turn.after", failedTurn("agent-2"));
+  await moveRecorded(h);
+  gateway.answers.b = then;
+  await h.rpc("agentbox.claude.check", {});
+  await h.runHook("agent.turn.after", failedTurn("agent-1"));
+  assert.equal((await h.rpc("agentbox.claude.status", {})).waiting.length, 1);
+  const sent = h.sent.length;
+  if (reloadFails) h.fail["agent.reload"] = true;
+  run.clock.advance(5 * MINUTE);
+  gateway.answers.a = usage(0.1, 0.1, 200, wallOf(run));
+  await h.rpc("agentbox.claude.check", {});
+  return { run, h, sent };
+}
+
+test("C7: a waiting agent whose project's new account is refused goes on with its old one once that has room, and the app says why", async () => {
+  const { run, h, sent } = await newOneFails({ status: 401, headers: { "request-id": "req_1" } });
+  await until(
+    async () => h.sent.length > sent && (await h.rpc("agentbox.claude.status", {})).switches.length === 2,
+    "it goes on with a",
+  );
+  const { places, switches, waiting } = await h.rpc("agentbox.claude.status", {});
+  const told = h.notifications.filter((n) => n.title === "Agent goes on with Claude account Personal");
+  const got = [await opensOn(h, "agent-1"), await opensOn(h, "agent-2")];
+  await run.stop();
+  assert.equal(waiting.length, 0);
+  assert.deepEqual(
+    [switches[0].agentId, switches[0].from, switches[0].to, switches[0].failed, switches[0].continued],
+    ["agent-1", "b", "a", "token-rejected", true],
+  );
+  assert.deepEqual(
+    told.map((n) => n.body),
+    [
+      "The last check of Second failed (token no longer works), so the agent was opened again with Personal, which has room, and told to go on. See Settings, Claude accounts.",
+    ],
+  );
+  assert.deepEqual(got, ["a", "b"], "it alone: the project stays on b");
+  assert.deepEqual(
+    places.map((p: { account: string }) => p.account),
+    ["b"],
+  );
+});
+
+test("C7: a waiting agent whose project's new account only gives no usable answer keeps waiting, though its old one has room", async () => {
+  const { run, h, sent } = await newOneFails({ status: 529, headers: { "request-id": "req_1" } });
+  await waitAsLongAgain(300, { atLeastMs: 500 });
+  const { waiting } = await h.rpc("agentbox.claude.status", {});
+  await run.stop();
+  assert.deepEqual([waiting.length, h.sent.length - sent], [1, 0]);
+});
+
+test("C7: a waiting agent that can't be opened again with its old account is told that the check of the new one failed", async () => {
+  const { run, h } = await newOneFails({ status: 401, headers: { "request-id": "req_1" } }, true);
+  const title = "Agent couldn't go on with Claude account Personal";
+  await until(() => h.notifications.some((n) => n.title === title), "the failure is told");
+  const { switches } = await h.rpc("agentbox.claude.status", {});
+  await run.stop();
+  assert.deepEqual([switches[0].to, switches[0].failed, switches[0].continued], ["a", "token-rejected", false]);
+  assert.match(
+    h.notifications.find((n) => n.title === title)!.body,
+    /^The last check of Second failed \(token no longer works\), so the agent was moved to Personal, but /,
+  );
+});
+
+test("C7: a waiting agent whose project's new account is refused goes on with the third account its notification named, and is not moved back within 30 minutes", async () => {
+  const run = start({ autoSwitch: true, accounts: THREE });
+  const { h } = run;
+  gateway.answers.c = fullFor(20, wallOf(run));
+  await h.rpc("agentbox.claude.check", {});
+  for (const id of ["agent-1", "agent-2"])
+    await h.runHook("agent.open.before", { request: claudeOpen({ agentId: id }) });
+  gateway.answers.a = usage(1, 0.7, 429, wallOf(run));
+  await h.runHook("agent.turn.after", failedTurn("agent-2"));
+  await moveRecorded(h);
+  gateway.answers.b = { status: 401, headers: { "request-id": "req_1" } };
+  await h.rpc("agentbox.claude.check", {});
+  await h.runHook("agent.turn.after", failedTurn("agent-1"));
+  const named = h.notifications.find((n) => n.title === "All Claude accounts are at their limit");
+  assert.match(named!.body, /Third is free first, in 20 min\. The agent goes on by itself/);
+  const sent = h.sent.length;
+  run.clock.advance(21 * MINUTE);
+  gateway.answers.c = usage(0.1, 0.1, 200, wallOf(run));
+  await h.rpc("agentbox.claude.check", {});
+  await until(
+    async () => h.sent.length > sent && (await h.rpc("agentbox.claude.status", {})).waiting.length === 0,
+    "it goes on with c",
+  );
+  const { switches, places } = await h.rpc("agentbox.claude.status", {});
+  assert.deepEqual([switches[0].from, switches[0].to, switches[0].failed], ["b", "c", "token-rejected"]);
+  assert.deepEqual([await opensOn(h, "agent-1"), places[0].account], ["c", "b"], "it alone: the project stays on b");
+  // It ran on a until it stopped there, so it is a, and not only b, that it is not moved back to for 30 minutes.
+  gateway.answers.a = usage(0.1, 0.1, 200, wallOf(run));
+  gateway.answers.c = usage(1, 0.9, 429, wallOf(run));
+  await h.rpc("agentbox.claude.check", {});
+  await h.runHook("agent.turn.after", failedTurn("agent-1"));
+  const waits = (await h.rpc("agentbox.claude.status", {})).waiting;
+  await run.stop();
+  assert.deepEqual(
+    waits.map((w: { from: string }) => w.from),
+    ["c"],
   );
 });

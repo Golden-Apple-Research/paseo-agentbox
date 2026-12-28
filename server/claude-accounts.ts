@@ -415,12 +415,21 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
     settings = next;
     applied = true;
     // Forgotten now, not only passed over, so a change taken back later does not bring a move back.
-    void store.keepMoves((projectId, move) => carriedOver(move, accountOrder(settings, projectId), settings.accounts));
-    // Another first account is the user's choice: an agent may go to it at once, also where it was moved off it lately.
-    if (before !== null) {
-      const first = (s: ClaudeSettings, projectId: string | null) => accountOrder(s, projectId).first;
-      void store.forgetLeft(agentsOf((projectId) => first(before, projectId) !== first(settings, projectId)));
-    }
+    const ended = { projects: new Set<string | null>(), agents: new Set<string>() };
+    void store.keepMoves((projectId, move, agentId) => {
+      const kept = carriedOver(move, accountOrder(settings, projectId), settings.accounts);
+      if (kept === null && agentId === null) ended.projects.add(projectId);
+      if (kept === null && agentId !== null) ended.agents.add(agentId);
+      return kept;
+    });
+    // Another first account, or a change that ends a move, is the user's choice: an agent may go at once to the account
+    // it gets by it, also where it was moved off it lately.
+    const first = (s: ClaudeSettings, projectId: string | null) => accountOrder(s, projectId).first;
+    const chosen = agentsOf(
+      (projectId) =>
+        ended.projects.has(projectId) || (before !== null && first(before, projectId) !== first(settings, projectId)),
+    );
+    void store.forgetLeft([...chosen, ...ended.agents]);
     // While no address is set, or none that can be asked, there are no other checks: those of the last one stay.
     const { gatewayUrl } = settings;
     const moved = gatewayUrl !== "" && gatewayUrlProblem(gatewayUrl) === null && store.keepGateway(gatewayUrl, now());
@@ -618,12 +627,12 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
    */
   const waitsUnseen = () =>
     settings.autoSwitch &&
-    Object.entries(store.waiting()).some(([agentId, { projectId }]) => {
+    Object.entries(store.waiting()).some(([agentId, { projectId, from }]) => {
       const model = modelFor(agentId);
       const view = model ? { model, checks: store.modelChecks() } : null;
       const standing = standingOf(settings, agentId, projectId);
-      const own = [homeAccount(standing, settings.accounts), standing.override?.account];
-      const { names } = standing.order;
+      const { first, names } = standing.order;
+      const own = [homeAccount(standing, settings.accounts), standing.override?.account, from === first ? from : null];
       return settings.accounts.some(({ name, autoSelect }) => {
         if ((!autoSelect || names?.includes(name) === false) && !own.includes(name)) return false;
         const { kind } = stateFor(store.histories(), name, now(), view);
@@ -865,8 +874,12 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
           // Its move is kept, with its model, so its open after the reload gets the account named here.
           if (made && !(await step("resume: move", move(decision, waiting.projectId, made)))) continue;
           const outcome = await step("resume: go on", goOn(paseo, decision));
-          // The move holds whatever came of it, so it is in the switch log, with whether the agent was told.
-          if (made) {
+          // Named with why it doesn't go on there: the account at its limit, or refused. Else it was only left lately.
+          const without = made && (made.failed || made.until > made.at) ? made : null;
+          // The move holds whatever came of it, so it is in the switch log, with whether the agent was told. Where the
+          // account it doesn't go on with was only left lately, the agent leaves the one it stopped on, or none.
+          const left = without?.from ?? waiting.from;
+          if (made && left !== account) {
             const continued = outcome.kind === "done";
             await step(
               "resume: record the move",
@@ -874,9 +887,10 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
                 at: made.at,
                 agentId,
                 projectName: waiting.projectName,
-                from: made.from,
+                from: left,
                 to: account,
                 reason: "limit",
+                ...(made.failed ? { failed: made.failed } : {}),
                 continued,
               }),
             );
@@ -901,18 +915,32 @@ export function createClaudeAccounts(host: PluginHost, deps: ClaudeDeps) {
             );
             notify(
               `resume:${agentId}:${waiting.since}`,
-              made
-                ? notifications.moveFailed(label(made.from), label(account))
+              without
+                ? notifications.moveFailed(label(without.from), label(account), without.failed)
                 : notifications.resumeFailed(label(account)),
               agentId,
             );
             continue;
           }
           log(logLine`agent ${outside(agentId)} goes on with Claude account ${outside(account)}`);
-          if (made)
+          if (without?.failed) {
             notify(
-              `switch:${agentId}:${made.until}`,
-              notifications.switched(label(made.from), label(account), made.until, made.at, staysThere(made)),
+              `resume:${agentId}:${waiting.since}`,
+              notifications.resumedElsewhere(label(without.from), label(account), without.failed),
+              agentId,
+            );
+            continue;
+          }
+          if (without)
+            notify(
+              `switch:${agentId}:${without.until}`,
+              notifications.switched(
+                label(without.from),
+                label(account),
+                without.until,
+                without.at,
+                staysThere(without),
+              ),
               agentId,
             );
           notify(`resume:${agentId}:${waiting.since}`, notifications.resumed(label(account)), agentId);
