@@ -1128,7 +1128,7 @@ the note of a run (B33) ends as done: only what ended an earlier cut was cut off
   call of Podman and each change of a file it really makes, so a new step is covered by itself; on what each cut leaves
   the plugin starts anew, and a start, one that comes before the plugin has ended the swap, one after Podman's call under
   way went on without it, the same action again, *Set Up Again*, *Delete Box* with data and the other project of the name
-  each get a host of their own (`test/box-cut-off.test.ts`)
+  each get a host of their own; an *Update All* under way goes on after the start that comes first, to its end (`test/box-cut-off.test.ts`)
 - "B30 B33 B40 box mode: Set Up Again of a box that runs, cut off after any of its steps, and what ends that cut off
   once more, leaves a box that comes back with one try" (also outside box mode, and for a stopped box and *Update All*):
   the start that ends a cut, and the *Create Box* after a late `rename`, are cut after each of their steps too
@@ -1597,7 +1597,8 @@ takes the image that is there, also one that waits for days. The queue starts ea
   one: a value this version doesn't know, as another version may write it, costs at most its entry, with a log line. A
   failure then stays with `could not start`, a run in a phase it doesn't know builds anew, a box of the run stays as it is.
 - **After a restart** a run cut off in its build builds anew, and one cut off in its swaps goes on with the boxes that
-  are left, also when the file could only be read later. A job the plugin's stop ended is no failure. The queue goes on
+  are left, also when the file could only be read later or an agent started first: that start's *Create Box* only finds the
+  box there or has it back (`BoxOutcome`'s `found`), and the queue forgets nothing for it. A job the plugin's stop ended is no failure. The queue goes on
   only once the settings were read and applied, so a new box gets the CA launches get. Until then nothing is built
   either: an *Update All* asked for meanwhile is kept, its boxes wait for the settings (`settings`), and it begins by itself.
 - **The proxy's CA** is never taken from a box by an update. While launches are to get one and none can be had (the proxy
@@ -1796,7 +1797,10 @@ The files of a box (`server/box-files.ts`, `server/box-files.mjs`, `shared/box-f
 - **An archive says what it lacks.** `tar` ends well (exit 0 or 1) also without a socket, without what went below a marked folder before it came to it, and
   with a file or folder that changed while it was read. The answer names each (`notWhole`: `socket`, `gone`, `changed`), at most
   `PACK_NAMED_MAX` names a reason, each at most `PACK_NAME_CHARS` of its end, and counts the rest; the screen says it under the
-  folder's row, beside what became of any other action, until it is dismissed or the folder left, deleted or moved away. A marked entry that itself went before `tar` came
+  folder's row, beside what became of any other action, until it is dismissed or the folder left, deleted or moved away. Once a folder is
+  renamed, what is told of it or a folder in it, what is on its way out of it, an open dialog and the screen itself have its new
+  name (`renamedIn`), and so do the progress, the outcome and the next request of an action that began before the rename ended.
+  What was told of an entry that had this name before, and is gone, is told no more. A marked entry that itself went before `tar` came
   to it (`gone`), what `tar` can't read, a word of it the program doesn't know, and sockets alone are a refusal, without an archive. A pipe and a
   device are in the archive as such. One that holds everything has the plain answer.
 - **The request names** a place (`project`, `worktrees`, `home`) and single names below it (`isEntryName`: no `/`, no NUL,
@@ -1878,6 +1882,12 @@ The files of a box (`server/box-files.ts`, `server/box-files.mjs`, `shared/box-f
   - "B43: an archive that lacks something says so with its name, what is not in it and why; one that holds everything says nothing"
   - "B43: what an archive lacks and what became of another action stand side by side, whichever ends first, until each is dismissed"
   - "B43: what an archive lacks is told no more once its folder is deleted or moved away"
+  - "B43: once a folder is renamed, what is told of it or a folder in it and what is on its way out of it go along, and so does the screen"
+  - "B43: what is on its way to another folder has its new name there once it is renamed; a refused rename changes nothing"
+  - "B43: a rename that ends while entries are deleted leads how that goes on, what becomes of it and its next request to the new name"
+  - "B43: a rename that ends while files are moved, uploaded or downloaded leads the next request to the new name"
+  - "B43: a rename that ends while a dialog is open or another rename runs gives what they are about its new name"
+  - "B43: once a file takes the name of one that is gone, what was told of that one is told no more, and each notice is dismissed alone"
   - "B43: a size reads in steps of 1024, rounded down, so a file at the limit never seems over it"
   - "B43: a file goes up and comes down part by part, unchanged, an empty one too"
   - "B43: an upload that is refused, given up or fails leaves nothing of it in the box; a refused name or size is never sent"
