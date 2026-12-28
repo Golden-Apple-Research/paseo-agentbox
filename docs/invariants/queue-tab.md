@@ -71,15 +71,16 @@ Settings changed while they are read are read once more, and never told as ones 
 ### QT1
 
 Every state of the queue and every cause that stops it has a sentence in the status row, and what it means and what to do
-once the row is opened.
+once the row is opened, naming only a button that is there.
 A number that isn't known is said to be not known, never as full or free, and the head says that not everything could be read.
 
 **Test:**
 
 - In `test/queue-view.test.ts`: "QT1: every cause that stops the queue has the design's sentence in the status row, and says
   there what to do", "QT1: running, paused and off say what the design says, and what isn't known is said, never as full or
-  free", "QT1: the Claude account's room is told, also why it won't be known by waiting", "QT1: the head says that not everything
-  could be read, of what the tab should show alone"
+  free", "QT1: a queue that can't be saved names the button its row has, also while it is paused or off", "QT1:
+  the Claude account's room is told, also why it won't be known by waiting", "QT1: the head says that not everything could be
+  read, of what the tab should show alone"
 
 ### QT2
 
@@ -106,12 +107,16 @@ In an app that gives a tab no way to a chat, no button leads to one.
 ### QT4
 
 What is to be done in another tab first stands above everything, and what the daemon would refuse then can't be pressed.
+Beside *Turn On* stands what starts then, as *Reset…* leaves the entries, or what keeps everything from starting. The daemon
+doesn't say of a queue that is off whether it is paused too, so what would start is said to do so unless it is paused.
 A closed entry says how and when, and which one still holds its task.
 
 **Test:**
 
 - In `test/queue-view.test.ts`: "QT4: what is to be done first is told in its order, and locks what the daemon refuses", "QT4:
-  the queue can be turned on once nothing is to be done first and all three are chosen, the model also as shown", "QT4: the closed
+  the queue can be turned on once nothing is to be done first and all three are chosen, the model also as shown", "QT4:
+  beside Turn On stands which entry starts then, and that nothing does only where none is open", "QT4: what
+  stands beside Turn On holds after the press, also of a queue that is paused, stopped or waits for its owner", "QT4: the closed
   entries say how and when, the newest first, and which still hold their task"
 
 ### QT5
@@ -133,6 +138,8 @@ That it still can't be read or saved goes with the button it asks to press, as t
 The dialogs say who waits for whom after the press, as the daemon does it: both go by `shared/queue-order.ts`.
 *Edit…* names as chosen what the entry really waits for, and one that waits for its owner's word can always be given it.
 What a dialog takes as typed the daemon takes too.
+That an entry is gone, or that the queue can't be read, is the daemon's answer to the change, never told from a task it did
+not give.
 
 **Test:**
 
@@ -140,7 +147,8 @@ What a dialog takes as typed the daemon takes too.
   offers when an entry starts, and names as chosen what it waits for now, also where another entry stands between", "QT6: an
   entry whose one before was skipped can be told to start, also as the first of the list, and nothing is chosen for it", "QT6:
   what a dialog takes as typed the daemon takes too, and only what was changed is sent", "QT6: Delete says that what waited for
-  an entry waits for the owner's word then, where that one did"
+  an entry waits for the owner's word then, where that one did", "QT6: Save in Edit Entry says of an entry deleted
+  elsewhere that it is gone, and that it can't be read only where that is so"
 
 ### QT7
 
