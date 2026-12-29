@@ -301,6 +301,7 @@ test("PC2: the CLI's environment holds only the allowed variables, and only thos
         SWITCHBOARD_BADGE: "b",
         LANG: "C.UTF-8",
         NODE_OPTIONS: "--require /tmp/x.js",
+        NODE_DISABLE_COMPILE_CACHE: "1",
       },
       hostProfile({}),
     ),
@@ -361,7 +362,11 @@ test("PC2: in box mode, also one the plugin refuses, the CLI gets HOME=/nonexist
       [],
       profile.kind,
     );
-    assert.deepEqual(seen.env, { PATH: env.PATH, HOME: "/nonexistent", PASEO_HOME: home }, profile.kind);
+    assert.deepEqual(
+      seen.env,
+      { PATH: env.PATH, HOME: "/nonexistent", PASEO_HOME: home, NODE_DISABLE_COMPILE_CACHE: "1" },
+      profile.kind,
+    );
     // Fixed, never the daemon's: also where the daemon has none.
     assert.equal(paseoCliEnv({ PATH: "/bin" }, profile).HOME, "/nonexistent", profile.kind);
   }
@@ -399,7 +404,7 @@ test("PC2: a process runner put in its place gets the program paseo, the argv, t
     assert.deepEqual(rest, {
       program: "paseo",
       argv: scheduleListArgv(),
-      allowedEnv: ["PATH", "HOME", "PASEO_HOME"],
+      allowedEnv: ["PATH", "HOME", "PASEO_HOME", "NODE_DISABLE_COMPILE_CACHE"],
       stderr: true,
       maxBytes: CLI_LIMITS.cliMaxBufferBytes,
       whenOver: "fail",

@@ -706,6 +706,7 @@ another program. Each call runs:
 |---|---|
 | `PATH` | To find `paseo`, and the `node` it runs with. |
 | `HOME` | The CLI's default home, `~/.paseo`, when `PASEO_HOME` is not set. In box mode (also one the plugin refuses) always `/nonexistent`, not the daemon's (invariant PC2). |
+| `NODE_DISABLE_COMPILE_CACHE` | Not the daemon's: `1` in box mode (also one the plugin refuses), so the CLI runs no compiled code from `PASEO_HOME` (invariant BM37). |
 | `PASEO_HOME` | The daemon's home: the CLI finds the running daemon there and signs in with the local credential the daemon writes there at each start. |
 
 **What rights it needs.** The daemon looks `paseo` up on its `PATH` itself, takes the first file of that name it
@@ -748,8 +749,8 @@ npm's link to Paseo itself. Only a link to the wrapper there, which an older ver
 
 The wrapper enters your rootless user namespace (`podman unshare`) and starts the first `paseo` on your `PATH` that
 is not itself, as the owner of `PASEO_HOME` there, with `setpriv --no-new-privs` and no other groups. Every argument
-reaches `paseo` unchanged, read by no shell. `paseo` gets a clean environment: `HOME=/nonexistent`, `PASEO_HOME` (yours,
-or Paseo's default `~/.paseo`), `PATH` (the folder of your `node`, `/usr/bin` and `/bin`), and of yours only `TERM`,
+reaches `paseo` unchanged, read by no shell. `paseo` gets a clean environment: `HOME=/nonexistent`,
+`NODE_DISABLE_COMPILE_CACHE=1`, `PASEO_HOME` (yours, or Paseo's default `~/.paseo`), `PATH` (the folder of your `node`, `/usr/bin` and `/bin`), and of yours only `TERM`,
 `COLORTERM`, `NO_COLOR`, `LANG`, `LC_ALL` and `TZ`. A token you have exported does not reach it: the boxes' user,
 the daemon's, could read it there. `paseo`, `node` and every folder on the way to them must be readable for the
 boxes' user, as for the daemon.
@@ -758,7 +759,9 @@ It prints one sentence, exits 78 and runs nothing when:
 
 - its folder, `paseo-cli-ns.sh` or `checks.sh` (the checks it shares with box mode's starter) is not yours, or group or
   others may write it;
-- `PASEO_HOST` is set (Paseo's CLI refuses it next to `PASEO_HOME`; for another daemon run `paseo` itself);
+- `PASEO_HOST` is set (Paseo's CLI refuses it next to `PASEO_HOME`; for another daemon run
+  `paseo` by its own path, with `NODE_DISABLE_COMPILE_CACHE=1`: without the variable a newer Paseo runs compiled code from `PASEO_HOME` as
+  you, [Security](security.md#box-mode-the-daemons-module-search));
 - the command starts the daemon (`start`, `onboard`, `daemon start`, `daemon run`, and `paseo` alone or with a first
   `--relay` or `--no-relay`, which Paseo runs as `onboard`): in box mode the daemon starts
   only through box mode's own service, with its mounts;
