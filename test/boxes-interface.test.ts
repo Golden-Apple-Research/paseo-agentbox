@@ -1508,6 +1508,8 @@ test("B43: through the plugin, each call of the Files screen reaches the box it 
     ["write", { ...file, id, offset: 0, size: 0, replace: false, data: "" }],
     ["entries", { does: "remove", place: "home", path: [], entries: [{ name: "a.txt", kind: "file" }] }],
     ["change", { does: "rename", ...file, to: "b.txt" }],
+    ["there", { place: "home", path: [], paths: [["a.txt"]] }],
+    ["put", { place: "home", path: [], things: [{ kind: "folder", path: ["a.txt"] }], data: "" }],
   ];
   const execs = () => podmanRuns(dir).filter((run) => run.argv[0] === "exec");
   for (const [call, rest] of calls) {
@@ -1955,6 +1957,7 @@ test("B41: a settings document from before the weekly update is valid and has it
     ownMemory: {},
     idleHours: 0,
     keepRunning: {},
+    fileLimitMb: 100,
   });
   assert.equal(boxSettingsSchema.safeParse({ previews: 3, updates: "daily" }).success, false);
   const { h, stop } = startPlugin(fullEnv(runDir()));

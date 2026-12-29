@@ -1,7 +1,9 @@
 import type { z } from "zod";
 import { NO_BOX } from "../shared/box-actions";
 import {
-  FILE_MAX_BYTES,
+  FILE_LIMITS_MB,
+  type FileLimitMb,
+  mbBytes,
   type FileEntry,
   type fileListRpc,
   type filePlacesRpc,
@@ -14,7 +16,7 @@ import {
 } from "../shared/box-files";
 import { oneLine } from "../shared/one-line";
 import { BOX_TEXTS } from "./boxes-texts";
-import { DOWNLOADS_MAX, type EachEnded, type Marked } from "./box-files-transfer";
+import { DOWNLOADS_MAX, leavesOf, type EachEnded, type Marked, type Tree } from "./box-files-transfer";
 import { yearClock } from "./clock";
 import { count } from "./count";
 import type { Known } from "./known";
@@ -65,6 +67,8 @@ export const FILES_TEXTS = {
   upToPlaces: "All folders",
   here: "This folder",
   upload: "Upload…",
+  uploadFolder: "Upload Folder…",
+  dropHere: "Drop to upload here",
   newFolder: "New Folder…",
   download: "Download",
   rename: "Rename…",
@@ -88,6 +92,7 @@ export const FILES_TEXTS = {
   link: "Link, not followed",
   other: "Neither a file nor a folder",
   empty: "Nothing in here yet",
+  emptyText: "Drag files and folders here to upload them",
   moreTitle: (n: number) => `${n} more`,
   moreText: `Only the first ${FILES_LISTED_MAX} entries are listed`,
   unnamable: (n: number) => `${count(n, "entry", "entries")} can't be shown`,
@@ -98,6 +103,11 @@ export const FILES_TEXTS = {
   noTransferText: "Open Paseo in a browser for them",
   unread: "The box didn't answer.",
   notSaved: "This app couldn't save it.",
+  notRead: "This device didn't let it be read.",
+  /** What goes on before folders are uploaded, and its word in the row. */
+  reading: { title: "Reading the folders", now: "Reading" },
+  lookingUp: "Checking what is there already",
+  files: (n: number) => count(n, "file"),
   uploading: (name: string) => `Uploading ${name}`,
   downloading: "Downloading",
   deleting: "Deleting",
@@ -150,6 +160,13 @@ export const FILES_TEXTS = {
     names: "Deleted",
     confirm: "Delete",
   },
+  largeDialog: {
+    title: "Upload Large Folders",
+    text: "These folders often hold thousands of small files. Leave them out, or upload them too.",
+    names: "Folders",
+    all: "Upload All",
+    leave: "Leave Out",
+  },
   replaceDialog: {
     title: (names: readonly string[]) =>
       names.length === 1 ? `Replace ${quoted(shown(names[0]!))}?` : "Replace These Files?",
@@ -176,6 +193,12 @@ export function sizeText(bytes: number): string {
   return `${value < 10 ? Math.floor(value * 10) / 10 : Math.floor(value)} ${UNITS[unit]!}`;
 }
 
+/** What the largest file can be set to, as the boxes' settings offer it. */
+export const FILE_LIMIT_OPTIONS = FILE_LIMITS_MB.map((mb) => ({ label: sizeText(mbBytes(mb)), value: String(mb) }));
+/** The choice behind `value`, none for a value that is none. */
+export const fileLimitIn = (value: string): FileLimitMb | undefined =>
+  FILE_LIMITS_MB.find((mb) => String(mb) === value);
+
 /** Why nothing was done, or not all of it, each one or two sentences. */
 export const REFUSAL_TEXTS: Readonly<Record<FileRefusal, string>> = {
   noBox: "This box or folder isn't there any more.",
@@ -185,7 +208,7 @@ export const REFUSAL_TEXTS: Readonly<Record<FileRefusal, string>> = {
   denied: "The box's own user isn't allowed to do that there.",
   exists: "Something with this name is there already.",
   changed: "It changed meanwhile. Look at it again first.",
-  tooBig: `Files over ${sizeText(FILE_MAX_BYTES)} don't go through this screen.`,
+  tooBig: `It's over the limit: ${quoted(BOX_TEXTS.settings.fileLimit)} in the settings of Boxes.`,
   full: "There is no room left on the disk.",
   kept: "Claude's and Codex's own files stay as they are.",
   badName: "This name can't be used.",
@@ -294,7 +317,11 @@ export function folderView(read: Known<Listing>, at: At, transfers: boolean): Fi
   if (answer.state !== "read") return answer;
   const { entries, more, unnamable, kept } = answer.value;
   const said: (SaidRow | false)[] = [
-    entries.length + more + unnamable + kept === 0 && { key: "empty", title: FILES_TEXTS.empty, text: null },
+    entries.length + more + unnamable + kept === 0 && {
+      key: "empty",
+      title: FILES_TEXTS.empty,
+      text: transfers ? FILES_TEXTS.emptyText : null,
+    },
     more > 0 && { key: "more", title: FILES_TEXTS.moreTitle(more), text: FILES_TEXTS.moreText },
     unnamable > 0 && {
       key: "unnamable",
@@ -326,6 +353,30 @@ export const nameRefusal = (name: string): string | null => (isNewName(name) ? n
 export function replaced(picked: readonly { name: string }[], entries: readonly EntryRow[]): string[] {
   const files = new Set(entries.flatMap(({ target }) => (target.kind === "file" ? [target.at.path.at(-1)!] : [])));
   return picked.map(({ name }) => name).filter((name) => files.has(name));
+}
+
+/** What was picked or dropped, each once: the names in the open folder. */
+export function topsOf({ folders, files, unread }: Tree): Marked[] {
+  const tops = new Map<string, Marked>();
+  for (const [name] of [...files.map(({ path }) => path), ...unread]) tops.set(name!, { name: name!, kind: "file" });
+  for (const [name] of folders) tops.set(name!, { name: name!, kind: "folder" });
+  return [...tops.values()];
+}
+
+/** What became of an upload of folders. */
+export function treeText(tree: Tree, ended: EachEnded): ReturnType<typeof eachText> {
+  const leaves = leavesOf(tree);
+  return eachText(leaves.some(({ folder }) => folder) ? "uploadAll" : "upload", leaves, ended);
+}
+
+/** What stands after a pick that was not uploaded, as something else was under way when it came. */
+export function missedText(picked: readonly Marked[]): { tone: "warning"; text: string } {
+  const all = these(picked, ...DOING[picked.some(({ kind }) => kind === "folder") ? "uploadAll" : "upload"].things);
+  const [were, them] = picked.length === 1 ? ["wasn't", "it"] : ["weren't", "them"];
+  return {
+    tone: "warning",
+    text: `${all} ${were} uploaded, as something else was still under way. Pick ${them} again.`,
+  };
 }
 
 /** What the Delete dialog says of what goes. */
@@ -369,9 +420,10 @@ export function packText(as: string, notWhole: readonly NotWhole[] = []): { tone
   return { tone: "warning", text: [FILES_TEXTS.packed(as), ...lacks].join(" ") };
 }
 
-/** What tells one outcome from another: one for each archive, and one (null) for all that run one at a time. */
-export const outcomeKey = (archive: At | null): string =>
-  archive === null ? "moved" : `packed:${JSON.stringify(archive)}`;
+/** What an outcome is of: an archive, what runs one at a time (`moved`), or a pick that came while that ran (`missed`). */
+export type OutcomeOf = At | "moved" | "missed";
+/** What tells one outcome from another. */
+export const outcomeKey = (of: OutcomeOf): string => (typeof of === "string" ? of : `packed:${JSON.stringify(of)}`);
 
 const ARCHIVE = ".tar.gz";
 /** The name an archive of `entries` is offered: the one entry's, else the folder's. */
@@ -419,6 +471,8 @@ const DOING = {
   remove: { now: FILES_TEXTS.deleting, done: "Deleted", not: "deleted", things: ["entry", "entries"] },
   move: { now: "Moving", done: "Moved", not: "moved", things: ["entry", "entries"] },
   upload: { now: "Uploading", done: "Uploaded", not: "uploaded", things: ["file", "files"] },
+  /** With folders among them nothing is in. */
+  uploadAll: { now: "Uploading", done: "Uploaded", not: "uploaded", things: ["entry", "entries"] },
   download: {
     now: FILES_TEXTS.downloading,
     done: "handed over for saving",
@@ -427,11 +481,15 @@ const DOING = {
   },
 } as const;
 
-/** What stands in the list while entries are deleted or moved. */
-export const doingText = (does: "remove" | "move", entries: readonly Marked[]): string =>
+/** What stands in the list while entries are deleted or moved, or folders uploaded. */
+export const doingText = (does: "remove" | "move" | "uploadAll", entries: readonly Marked[]): string =>
   `${DOING[does].now} ${these(entries)}`;
 
-const STAYED_TEXTS = { ...REFUSAL_TEXTS, notSaved: FILES_TEXTS.notSaved } satisfies Record<Stayed, string>;
+const STAYED_TEXTS = {
+  ...REFUSAL_TEXTS,
+  notSaved: FILES_TEXTS.notSaved,
+  notRead: FILES_TEXTS.notRead,
+} satisfies Record<Stayed, string>;
 
 /** Which things were not done, each reason once: the first it holds for, and how many more. */
 function stayedTexts(stayed: EachEnded["stayed"]): string[] {

@@ -7,26 +7,37 @@ import {
   FILE_MAX_BYTES,
   FILE_PART_BYTES,
   FILE_REFUSALS,
+  TREE_MAX,
   type FileEntry,
   type FileKind,
   type FileRefusal,
   type NotWhole,
 } from "../shared/box-files";
+import { boxSettingsSchema } from "../shared/box-settings";
+import { BOX_TEXTS } from "../client/boxes-texts";
 import * as transfer from "../client/box-files-transfer";
 import {
+  alreadyThere,
   doEach,
   download,
   downloadEach,
+  dropZone,
   fromBase64,
+  joined,
+  pickFolder,
+  readDropped,
   SAVES_APART_MS,
   toBase64,
   upload,
   uploadEach,
   uploadId,
+  uploadTree,
   type EachEnded,
   type Marked,
   type PickedFile,
+  type DroppedEntry,
   type TransferCalls,
+  type Tree,
 } from "../client/box-files-transfer";
 import * as view from "../client/box-files-view";
 import {
@@ -37,11 +48,14 @@ import {
   isWithin,
   downloadName,
   eachText,
+  FILE_LIMIT_OPTIONS,
+  fileLimitIn,
   FILES_TEXTS,
   folderName,
   folderView,
   into,
   markedDownload,
+  missedText,
   nameRefusal,
   namesText,
   packText,
@@ -51,6 +65,7 @@ import {
   replaced,
   shown,
   sizeText,
+  treeText,
   type At,
   type Carried,
 } from "../client/box-files-view";
@@ -116,6 +131,12 @@ test("B43: what a list leaves out is said, and an app that can't pick or save fi
     return view.state === "read" ? view.said.map((row) => row.title) : [];
   };
   assert.deepEqual(said([]), ["Nothing in here yet"]);
+  // How several folders go up at once, only where the app can take them.
+  const hint = (transfers: boolean) => {
+    const shown = folderView(listing([]), TOP, transfers);
+    return shown.state === "read" ? shown.said[0]!.text : null;
+  };
+  assert.deepEqual([hint(true), hint(false)], ["Drag files and folders here to upload them", null]);
   assert.deepEqual(said([file("a")], 12, 1), ["12 more", "1 entry can't be shown"]);
   assert.deepEqual(said([], 0, 0, 3), ["Claude's and Codex's own files"]);
   const phone = folderView(listing([file("a")]), TOP, false);
@@ -301,6 +322,7 @@ test("B43: of several uploads a file that is refused holds up none after it, and
         return Promise.resolve(answer === undefined ? { ok: true } : { ok: false, why: answer });
       },
       drop: () => Promise.resolve({ ok: true }),
+      ...{ put: () => assert.fail("no folder goes up"), there: () => assert.fail("nothing is looked up") },
     };
     const ended = await uploadEach(
       calls,
@@ -511,9 +533,10 @@ test("B43: an archive that lacks something says so with its name, what is not in
  * writes waits until the test answers it.
  */
 function filesScreen(...more: string[]) {
-  const waiting: Record<"change" | "changeEach" | "read" | "write", Array<(answer: object) => void>> = {
-    ...{ change: [], changeEach: [], read: [], write: [] },
-  };
+  const waiting: Record<
+    "change" | "changeEach" | "read" | "write" | "put" | "there",
+    Array<(answer: object) => void>
+  > = { change: [], changeEach: [], read: [], write: [], put: [], there: [] };
   const asked: Array<{ path: string[]; into?: string[] }> = [];
   const wait = (which: keyof typeof waiting) => (request: { path: string[] }) => {
     asked.push(request);
@@ -524,18 +547,34 @@ function filesScreen(...more: string[]) {
     places: { ok: true, places: [{ place: "project", folder: "/projects/web-shop" }] },
     folder: listing([file("src", { kind: "folder" }), file("old"), ...more.map((name) => file(name))]).value,
   };
+  const trees: Array<(tree: Tree) => void> = [];
+  const pickFolder = () => new Promise<Tree>((go) => trees.push(go));
+  type Zone = Parameters<typeof transfer.dropZone>[1];
+  let zone: Zone | null = null;
+  const dropZone = (_: unknown, handlers: Zone) => void (zone = handlers);
   const pickFiles = () => new Promise<readonly PickedFile[]>((go) => picks.push(go));
-  const calls = { ...view, ...transfer, pickFiles, known, change: wait("change"), changeEach: wait("changeEach") };
+  const calls = {
+    ...view,
+    ...transfer,
+    pickFiles,
+    pickFolder,
+    dropZone,
+    known,
+    change: wait("change"),
+    changeEach: wait("changeEach"),
+  };
   const draw = mounted<[object], Drawn>("client/box-files-screen.tsx", "Files", {
     ...calls,
     ...{ filePlacesRpc: null, fileListRpc: null, fileReadRpc: wait("read"), fileWriteRpc: wait("write") },
+    ...{ filePutRpc: wait("put"), fileThereRpc: wait("there") },
     ...{ fileChangeRpc: calls.change, fileEntriesRpc: calls.changeEach, useRpc: (call: unknown) => call },
     ...{ BOX_FILES_KEY: "files", FILES_KEYS: [], SPACE: {}, readAgainHead: () => null, useReadAgain: () => null },
     ...{ boxPlacesKey: () => "places", boxFolderKey: () => "folder", useNav: () => ({}) },
     useQueryClient: () => ({ invalidateQueries: async () => undefined }),
     useQuery: ({ queryKey }: { queryKey: keyof typeof reads }) => ({ data: reads[queryKey], isSuccess: true }),
   });
-  const shows = () => draw({ box: "web-shop", theme: {}, layout: { platform: "web", compact: false } });
+  const shows = () =>
+    draw({ box: "web-shop", zone: { current: null }, theme: {}, layout: { platform: "web", compact: false } });
   const rows = () => drawnIn(shows(), "List")[0]!.props.rows as ListRow[];
   const row = (title: string) => rows().find((one) => one.title === title)!;
   const press = (title: string, label: string) => {
@@ -544,6 +583,12 @@ function filesScreen(...more: string[]) {
     actions.find((action) => action.label === label)!.onPress();
   };
   const dialog = <Props>(tag: string) => drawnIn(shows(), tag)[0]!.props as Props;
+  /** *Delete* in its dialog, which closes. */
+  const confirmed = () => {
+    const { close, remove } = dialog<{ close(): void; remove(): void }>("RemoveModal");
+    close();
+    remove();
+  };
   return {
     rows,
     row,
@@ -567,7 +612,7 @@ function filesScreen(...more: string[]) {
     },
     remove(name: string) {
       press(name, "Delete…");
-      dialog<{ remove(): void }>("RemoveModal").remove();
+      confirmed();
     },
     /** Marks the entry `name` in the folder shown and presses `label`. */
     marked(name: string, label: string) {
@@ -583,9 +628,20 @@ function filesScreen(...more: string[]) {
       row("This folder").action!.onPress!();
       return { pick: async (...files: PickedFile[]) => (picks.shift()!(files), await turn()) };
     },
+    /** *Upload Folder…* in the folder shown, and what the reader picks for it once `pick` is called. */
+    uploadFolder() {
+      press("This folder", "Upload Folder…");
+      return { pick: async (tree: Tree) => (trees.shift()!(tree), await turn()) };
+    },
+    /** What is dragged over the screen now, and dropped there. */
+    zone: () => (shows(), zone!),
+    leave: () => draw.leave(),
+    /** How many calls wait for an answer. */
+    waits: () => Object.values(waiting).reduce((sum, calls) => sum + calls.length, 0),
+    dialogs: () => ["LargeModal", "ReplaceModal"].filter((tag) => drawnIn(shows(), tag).length > 0),
     dialog,
     press,
-    removeMarked: () => dialog<{ remove(): void }>("RemoveModal").remove(),
+    removeMarked: () => confirmed(),
     moveHere: () => row("Move “src”").action!.onPress!(),
     /** *Rename…* of `title`'s row to `to`, its dialog closed by Cancel while it goes on. */
     rename(title: string, to: string) {
@@ -943,11 +999,25 @@ test("B43: a size reads in steps of 1024, rounded down, so a file at the limit n
     [1024, "1 KB"],
     [1536, "1.5 KB"],
     [1024 * 1024 - 1, "1023 KB"],
-    [FILE_MAX_BYTES, "100 MB"],
+    [100 * 1024 * 1024, "100 MB"],
     [5.99 * 1024 ** 3, "5.9 GB"],
     [2048 * 1024 ** 4, "2048 TB"],
   ];
   for (const [bytes, text] of sizes) assert.equal(sizeText(bytes), text);
+});
+
+test("B43: the largest file is one of a few sizes, 100 MB unless chosen, and what is over it names the setting as it stands in Boxes", () => {
+  assert.deepEqual(
+    FILE_LIMIT_OPTIONS.map(({ label }) => label),
+    ["100 MB", "250 MB", "500 MB", "1 GB", "2 GB", "5 GB"],
+  );
+  assert.deepEqual([fileLimitIn("1024"), fileLimitIn("7"), fileLimitIn("")], [1024, undefined, undefined]);
+  assert.equal(boxSettingsSchema.parse({}).fileLimitMb, 100);
+  for (const fileLimitMb of [0, 99, 10240, "100", null])
+    assert.equal(boxSettingsSchema.safeParse({ fileLimitMb }).success, false, String(fileLimitMb));
+  const { fileLimit, fileLimitHint } = BOX_TEXTS.settings;
+  assert.ok(REFUSAL_TEXTS.tooBig.includes(fileLimit));
+  assert.ok(fileLimit.length <= 40 && fileLimitHint.length <= 80 && !fileLimitHint.endsWith("."));
 });
 
 /** A file of this device with `bytes`. */
@@ -986,6 +1056,7 @@ function boxOf(
       answer("drop");
       return { ok: true };
     },
+    ...{ put: () => assert.fail("no folder goes up"), there: () => assert.fail("nothing is looked up") },
   };
   return { calls, made, whole: () => Buffer.concat(parts) };
 }
@@ -1059,4 +1130,468 @@ test("B43: each upload has a number of its own, in the form the box takes", () =
   const ids = new Set(Array.from({ length: 50 }, uploadId));
   assert.equal(ids.size, 50);
   for (const id of ids) assert.match(id, /^[0-9a-f]{16}$/);
+});
+
+const bytesOf = (text: string) => new Uint8Array(Buffer.from(text));
+/** What was read of `files`, each by its path, and of the folders above them and `empty`. */
+function treeOf(files: Record<string, Uint8Array>, empty: string[] = []): Tree {
+  const paths = Object.keys(files).map((path) => path.split("/"));
+  const folders = new Set(paths.flatMap((path) => path.slice(0, -1).map((_, i) => path.slice(0, i + 1).join("/"))));
+  return {
+    folders: [...folders, ...empty].map((path) => path.split("/")),
+    files: Object.entries(files).map(([path, bytes]) => ({
+      path: path.split("/"),
+      file: picked(path.split("/").at(-1)!, bytes),
+    })),
+    ...{ unread: [], large: [] },
+  };
+}
+
+/** A box that keeps what is put into it by path; `refuse` answers for a path, `most` how many things a call comes to. */
+function treeBox(refuse: Record<string, FileRefusal | "lost"> = {}, most = Infinity) {
+  const has = new Map<string, Uint8Array | null>();
+  const calls: { does: string; count: number; bytes: number }[] = [];
+  const parts = new Map<string, Uint8Array[]>();
+  const whole = (path: string[], below: string[]) => [...path, ...below].join("/");
+  const box: TransferCalls = {
+    read: () => assert.fail("nothing is read"),
+    drop: async () => ({ ok: true }),
+    write: async ({ path, offset, size, data }) => {
+      const name = path.join("/");
+      calls.push({ does: `write ${name}`, count: 1, bytes: size });
+      const why = refuse[name];
+      if (why !== undefined && why !== "lost") return { ok: false, why };
+      parts.set(name, [...(offset === 0 ? [] : parts.get(name)!), fromBase64(data)]);
+      has.set(name, new Uint8Array(Buffer.concat(parts.get(name)!)));
+      return { ok: true };
+    },
+    there: async ({ path, paths }) => {
+      calls.push({ does: "there", count: paths.length, bytes: 0 });
+      const asked = paths.slice(0, most);
+      if (asked.some((below) => refuse[whole(path, below)] === "lost")) throw new Error("offline");
+      const found = asked.flatMap((below, nth) => {
+        const it = has.get(whole(path, below));
+        return it === undefined ? [] : [{ nth, kind: it === null ? ("folder" as const) : ("file" as const) }];
+      });
+      return { ok: true, did: asked.length, found };
+    },
+    put: async ({ path, things, data }) => {
+      const bytes = fromBase64(data);
+      calls.push({ does: "put", count: things.length, bytes: bytes.length });
+      const stayed: { nth: number; why: FileRefusal }[] = [];
+      let at = 0;
+      const came = things.slice(0, most);
+      for (const [nth, thing] of came.entries()) {
+        const name = whole(path, thing.path);
+        const mine = thing.kind === "file" ? bytes.slice(at, (at += thing.size)) : null;
+        const why = refuse[name];
+        if (why === "lost") throw new Error("offline");
+        if (why !== undefined) stayed.push({ nth, why });
+        else if (thing.kind === "file" && has.has(name) && !thing.replace) stayed.push({ nth, why: "exists" });
+        // As the box says it where the folder is missing.
+        else if (thing.path.length > 1 && has.get(whole(path, thing.path.slice(0, -1))) !== null)
+          stayed.push({ nth, why: "gone" });
+        else has.set(name, mine);
+      }
+      return { ok: true, did: came.length, stayed };
+    },
+  };
+  return { box, has, calls };
+}
+const OPEN = () => ({ box: "web-shop", place: "project" as const, path: ["open"] });
+
+test("B43: folders go up with all in them, many small files in one call, a large one part by part, each unchanged", async () => {
+  const big = some(FILE_PART_BYTES + 3);
+  const files = Object.fromEntries(
+    Array.from({ length: TREE_MAX + 20 }, (_, i) => [`shop/src/f${i}`, bytesOf(`${i}`)]),
+  );
+  const tree = treeOf(
+    { ...files, "shop/big": big, "docs/half": some(700_000), "docs/other": some(700_000), top: some(3) },
+    ["docs/empty"],
+  );
+  const { box, has, calls } = treeBox({}, 300);
+  const way = going();
+  const ended = await uploadTree(box, tree, OPEN, new Set(), way);
+  assert.deepEqual(ended, { did: tree.files.length + 1, stayed: [], early: null });
+  assert.equal(treeText(tree, ended).text, `Uploaded ${tree.files.length + 1} entries.`);
+  for (const { path, file } of tree.files) {
+    const there = has.get(["open", ...path].join("/"))!;
+    assert.deepEqual(Buffer.from(there), Buffer.from(await file.slice(0, file.size).arrayBuffer()), path.join("/"));
+  }
+  assert.equal(has.get("open/docs/empty"), null);
+  const puts = calls.filter(({ does }) => does === "put");
+  assert.ok(puts.length <= 6, `${puts.length} calls`);
+  assert.ok(puts.every(({ count, bytes }) => count <= TREE_MAX && bytes <= FILE_PART_BYTES));
+  assert.equal(calls.filter(({ does }) => does === "write open/shop/big").length, 2);
+  assert.ok(way.shares.every((share, i) => share >= (way.shares[i - 1] ?? 0) && share <= 1));
+  assert.equal(way.shares.at(-1), 1);
+});
+
+test("B43: of folders that go up, what is refused holds up nothing else, and a refused folder gives its reason to all in it", async () => {
+  const tree = treeOf(
+    {
+      ...{
+        "shop/a": bytesOf("a"),
+        "shop/no/b": bytesOf("b"),
+        "shop/no/deep/c": bytesOf("c"),
+        "shop/there": bytesOf("d"),
+      },
+      ...{ "shop/over": bytesOf("new"), "shop/bad\nname": bytesOf("e"), "shop/e": bytesOf("e") },
+    },
+    ["shop/no/empty"],
+  );
+  tree.unread.push(["shop", "locked"]);
+  tree.files.push({ path: ["shop", "huge"], file: { ...picked("huge", some(1)), size: FILE_MAX_BYTES + 1 } });
+  tree.files.push({ path: ["shop", "cut"], file: { ...picked("cut", some(1)), size: 2 } });
+  const { box, has } = treeBox({ "open/shop/no": "denied" });
+  has.set("open/shop", null);
+  for (const name of ["there", "over"]) has.set(`open/shop/${name}`, bytesOf("old"));
+  const ended = await uploadTree(box, tree, OPEN, new Set(["shop/over"]), going());
+  assert.equal(ended.early, null);
+  assert.equal(ended.did, 11);
+  assert.deepEqual(Object.fromEntries(ended.stayed.map(({ name, why }) => [name, why])), {
+    ...{ "shop/locked": "notRead", "shop/no/b": "denied", "shop/no/deep/c": "denied", "shop/no/empty": "denied" },
+    ...{ "shop/there": "exists", "shop/bad\nname": "badName", "shop/huge": "tooBig", "shop/cut": "changed" },
+  });
+  const text = (name: string) => Buffer.from(has.get(`open/shop/${name}`)!).toString();
+  assert.deepEqual([text("a"), text("e"), text("over"), text("there")], ["a", "e", "new", "old"]);
+  const { tone, text: said } = treeText(tree, ended);
+  assert.equal(tone, "danger");
+  assert.match(said, /^3 of 11 entries uploaded\. “shop\/locked”: This device didn't let it be read\./);
+  assert.match(said, /“shop\/no\/empty” and 2 more: The box's own user isn't allowed/);
+});
+
+test("B43: of two files that go up under one name the second is told as there already, never put over the first", async () => {
+  const twice = (text: string) => ({ path: ["shop", "x"], file: picked("x", bytesOf(text)) });
+  const tree: Tree = { ...treeOf({}), folders: [["shop"]], files: [twice("one"), twice("two")] };
+  const { box, has } = treeBox();
+  has.set("open/shop", null);
+  has.set("open/shop/x", bytesOf("old"));
+  const looked = await alreadyThere(box, tree, OPEN, going());
+  assert.deepEqual(looked, { ok: true, value: ["shop/x"] });
+  const ended = await uploadTree(box, tree, OPEN, new Set(["shop/x"]), going());
+  assert.deepEqual(ended, { did: 2, stayed: [{ name: "shop/x", why: "exists" }], early: null });
+  assert.equal(Buffer.from(has.get("open/shop/x")!).toString(), "one");
+  // The same for files picked one by one, as from a list of what a search found.
+  const single = boxOf();
+  const files = [picked("x", some(1)), picked("x", some(2))];
+  const each = await uploadEach(
+    single.calls,
+    files,
+    () => ({ entry: TO, replace: true }),
+    () => going(),
+  );
+  assert.deepEqual(each, { did: 2, stayed: [{ name: "x", why: "exists" }], early: null });
+  assert.deepEqual(single.made, ["write 0 of 1 over"]);
+});
+
+test("B43: Cancel and a lost answer end an upload of folders, and what was put there before stays and is counted", async () => {
+  const files = Object.fromEntries(["a", "b", "c", "d"].map((name) => [`shop/${name}`, some(600_000)]));
+  const tree = treeOf(files);
+  const given = treeBox();
+  // Asked before each batch is filled and again before it is sent.
+  assert.deepEqual(await uploadTree(given.box, tree, OPEN, new Set(), going(4)), {
+    did: 2,
+    stayed: [],
+    early: "cancelled",
+  });
+  assert.deepEqual([...given.has.keys()], ["open/shop", "open/shop/a", "open/shop/b"]);
+  const lost = treeBox({ "open/shop/c": "lost" });
+  assert.deepEqual(await uploadTree(lost.box, tree, OPEN, new Set(), going()), { did: 2, stayed: [], early: "unread" });
+});
+
+test("B43: before folders go up, only files that would take another's place are named, and nothing in a new folder is asked for", async () => {
+  const tree = treeOf({
+    "shop/a": some(1),
+    "shop/src/b": some(1),
+    "shop/kind": some(1),
+    "new/a": some(1),
+    top: some(1),
+  });
+  const { box, has, calls } = treeBox({}, 2);
+  for (const name of ["shop", "shop/src", "shop/kind"]) has.set(`open/${name}`, null);
+  for (const name of ["shop/src/b", "top"]) has.set(`open/${name}`, some(1));
+  assert.deepEqual(await alreadyThere(box, tree, OPEN, going()), { ok: true, value: ["shop/src/b", "top"] });
+  assert.deepEqual(
+    calls.map(({ count }) => count),
+    [3, 1, 3, 1],
+  );
+  assert.deepEqual(await alreadyThere(box, tree, OPEN, going(1)), { ok: false, why: "cancelled" });
+  const lost = treeBox({ "open/new": "lost" });
+  assert.deepEqual(await alreadyThere(lost.box, tree, OPEN, going()), { ok: false, why: "unread" });
+});
+
+/** A dropped entry: a folder of others, a file with its text, or, null, one that can't be read. */
+type Dropped = { [name: string]: Dropped } | string | null;
+function dropped(name: string, what: Dropped, read: string[] = []): DroppedEntry {
+  const isDirectory = typeof what === "object" && what !== null;
+  return {
+    ...{ name, isDirectory },
+    file: (done, failed) => (what === null ? failed(new Error("no")) : done(picked(name, bytesOf(String(what))))),
+    createReader: () => {
+      read.push(name);
+      const left = Object.entries(isDirectory ? what : {}).map(([name, what]) => dropped(name, what, read));
+      return {
+        // Some at a time, as Chromium does, and none at the end.
+        readEntries: (done, failed) => (name === "shut" ? failed(new Error("no")) : done(left.splice(0, 2))),
+      };
+    },
+  };
+}
+const pathsOf = ({ folders, files, unread, large }: Tree) => ({
+  folders: folders.map((path) => path.join("/")).sort(),
+  files: files.map(({ path }) => path.join("/")).sort(),
+  unread: unread.map((path) => path.join("/")).sort(),
+  large: large.map(({ path }) => path.join("/")).sort(),
+});
+
+test("B43: what is dropped is read folder by folder, several at once; node_modules and .git below one wait for an answer", async () => {
+  const read: string[] = [];
+  const shop = {
+    ...{ a: "1", b: "2", c: "3", empty: {}, locked: null, shut: { x: "" } },
+    ...{ node_modules: { x: { ".git": { HEAD: "" }, "i.js": "" } }, src: { ".git": "gitdir: elsewhere", d: "4" } },
+  };
+  const found: number[] = [];
+  const reading = { given: () => false, found: (files: number) => void found.push(files) };
+  const tree = await readDropped(
+    [dropped("shop", shop, read), dropped("docs", { e: "5" }, read), dropped("f", "6")],
+    reading,
+  );
+  const seen = pathsOf(tree);
+  assert.deepEqual(seen, {
+    folders: ["docs", "shop", "shop/empty", "shop/shut", "shop/src"],
+    files: ["docs/e", "f", "shop/a", "shop/b", "shop/c", "shop/src/.git", "shop/src/d"],
+    unread: ["shop/locked", "shop/shut"],
+    large: ["shop/node_modules"],
+  });
+  assert.equal(found.at(-1), 7);
+  assert.ok(!read.includes("node_modules"), "it is read only once it is to go");
+  const more = await tree.large[0]!.read(reading);
+  const inLarge = ["shop/node_modules/x/.git/HEAD", "shop/node_modules/x/i.js"];
+  assert.deepEqual(pathsOf(joined([tree, more])).files, [...seen.files, ...inLarge].sort());
+  assert.deepEqual(more.large, []);
+  // One that was itself dropped goes without a question.
+  assert.deepEqual(pathsOf(await readDropped([dropped(".git", { HEAD: "" })], reading)).files, [".git/HEAD"]);
+  // A device that gives no answer holds up neither Cancel nor what is started next.
+  const silent = { ...dropped("silent", {}), createReader: () => ({ readEntries: () => undefined }) };
+  const from = Date.now();
+  await readDropped([silent], { ...reading, given: () => Date.now() - from > 20 });
+  // A folder that leads into itself ends at the depth the box takes.
+  const loop: Dropped = {};
+  loop["again"] = loop;
+  assert.equal((await readDropped([dropped("loop", loop)], reading)).folders.length, 65);
+  assert.deepEqual(pathsOf(await readDropped([dropped("shop", shop)], { ...reading, given: () => true })).folders, []);
+});
+
+test("B43: a picked folder comes with its folders, each before what is in it, and its large ones apart", async (t) => {
+  const page = globalThis as unknown as { document?: object };
+  t.after(() => delete page.document);
+  const paths = ["shop/src/deep/a", "shop/.git/HEAD", "shop/.git/refs/x", "shop/b", "shop/src/node_modules/x/i.js"];
+  const input: Record<string, unknown> = {
+    files: paths.map((path) => ({ ...picked(path.split("/").at(-1)!, some(1)), webkitRelativePath: path })),
+    addEventListener: (event: string, then: () => void) => void (event === "change" && setImmediate(then)),
+    click: () => undefined,
+  };
+  page.document = { createElement: () => input };
+  const tree = await pickFolder();
+  assert.deepEqual([input.type, input.webkitdirectory], ["file", true]);
+  assert.deepEqual(tree.folders, [["shop"], ["shop", "src"], ["shop", "src", "deep"]]);
+  assert.deepEqual(pathsOf(tree).files, ["shop/b", "shop/src/deep/a"]);
+  assert.deepEqual(pathsOf(tree).large, ["shop/.git", "shop/src/node_modules"]);
+  // A browser that knows no folder dialog picks files instead, and names no folder.
+  input.files = [{ ...picked("photo.jpg", some(1)), webkitRelativePath: "" }];
+  assert.deepEqual(pathsOf(await pickFolder()), { folders: [], files: ["photo.jpg"], unread: [], large: [] });
+  const reading = { given: () => false, found: () => undefined };
+  const all = joined([tree, ...(await Promise.all(tree.large.map(({ read }) => read(reading))))]);
+  assert.deepEqual(pathsOf(all).files, [...paths].sort());
+  assert.equal(new Set(pathsOf(all).folders).size, all.folders.length);
+});
+
+test("B43: files dragged over the screen are taken only where they can go, and never open in Paseo's place", () => {
+  const heard = new Map<string, (event: object) => void>();
+  const inside = {};
+  /** What hears the event once the screen's view, or a dialog beside it, let it by. */
+  const page = new Map<string, (event: object) => void>();
+  const node = {
+    ownerDocument: {
+      addEventListener: (event: string, then: (event: object) => void) => void page.set(event, then),
+      removeEventListener: (event: string) => void page.delete(event),
+    },
+    contains: (other: object | null) => other === inside,
+    addEventListener: (event: string, then: (event: object) => void) => void heard.set(event, then),
+    removeEventListener: (event: string) => void heard.delete(event),
+  };
+  let takes = true;
+  const said: unknown[] = [];
+  const stop = dropZone(node, {
+    takes: () => takes,
+    over: (is) => void said.push(is),
+    drop: (entries) => void said.push(entries.map(({ name }) => name)),
+  });
+  const fire = (type: string, more: object = {}, types = ["Files"], where = heard) => {
+    let stopped = false;
+    const items = ["shop", null, "a"].map((name) => ({ webkitGetAsEntry: () => name && dropped(name, "") }));
+    const dataTransfer = { types, items, dropEffect: "" };
+    where.get(type)!({ preventDefault: () => (stopped = true), relatedTarget: null, dataTransfer, ...more });
+    return [stopped, dataTransfer.dropEffect];
+  };
+  assert.deepEqual(fire("dragover"), [true, "copy"]);
+  fire("dragleave", { relatedTarget: inside });
+  fire("dragleave");
+  fire("drop");
+  assert.deepEqual(said.splice(0), [true, false, false, ["shop", "a"]]);
+  takes = false;
+  assert.deepEqual([fire("dragover"), fire("drop")[0]], [[true, "none"], true]);
+  assert.deepEqual(said.splice(0), [false, false]);
+  // Text dragged in a field is the field's own.
+  assert.deepEqual(fire("drop", {}, ["text/plain"])[0], false);
+  // Beside the screen, as over an open dialog, nothing is taken and the browser opens nothing; but where another part of
+  // Paseo took it already, it goes on as that part said.
+  takes = true;
+  assert.deepEqual(
+    [fire("dragover", {}, ["Files"], page), fire("drop", {}, ["Files"], page)[0]],
+    [[true, "none"], true],
+  );
+  assert.deepEqual(fire("dragover", { defaultPrevented: true }, ["Files"], page), [false, ""]);
+  assert.deepEqual(fire("drop", {}, ["text/plain"], page)[0], false);
+  assert.deepEqual(said, []);
+  stop();
+  assert.deepEqual([heard.size, page.size], [0, 0]);
+  // The phone app's views hear no such events.
+  dropZone(null, { takes: () => true, over: () => undefined, drop: () => undefined })();
+});
+
+test("B43: folders go up only once large ones in them and files they replace were asked about, by the names of then", async () => {
+  const modules = treeOf({ "shop/node_modules/i.js": bytesOf("js") });
+  const shop = (): Tree => ({
+    ...treeOf({ "shop/a": bytesOf("a") }),
+    large: [{ path: ["shop", "node_modules"], read: async () => modules }],
+  });
+  const answers = { did: 1, stayed: [], ok: true };
+  const screen = filesScreen();
+  screen.go("Project folder");
+  screen.go("src");
+  // The folder it goes to is renamed meanwhile; the box answers that once a dialog is open.
+  const folder = screen.uploadFolder();
+  screen.rename("This folder", "lib");
+  await folder.pick(shop());
+  assert.deepEqual(screen.dialogs(), ["LargeModal"]);
+  const large = screen.dialog<{ names: string[]; leave(): void; close(): void }>("LargeModal");
+  assert.deepEqual(large.names, ["shop/node_modules"]);
+  // While a dialog is open nothing more is taken.
+  assert.equal(screen.zone().takes(), false);
+  large.close();
+  large.leave();
+  await turn();
+  await screen.answer("there", { ...answers, found: [{ nth: 0, kind: "folder" }] });
+  await screen.answer("there", { ...answers, found: [{ nth: 0, kind: "file" }] });
+  assert.deepEqual(screen.dialogs(), ["ReplaceModal"]);
+  await screen.answer("change", { ok: true });
+  const replace = screen.dialog<{ names: string[]; replace(): void; close(): void }>("ReplaceModal");
+  assert.deepEqual(replace.names, ["shop/a"]);
+  assert.deepEqual(screen.told(), []);
+  replace.close();
+  replace.replace();
+  await turn();
+  assert.deepEqual(screen.askedAt(), ["lib"]);
+  await screen.answer("put", { ...answers, did: 2 });
+  assert.deepEqual(screen.told(), [["This folder", "Uploaded “shop/a”."]]);
+  // Dropped, with the large folder along: all of it goes in one upload.
+  const drops = screen.zone();
+  assert.equal(drops.takes(), true);
+  drops.drop([dropped("shop", { a: "a", node_modules: { "i.js": "js" } })]);
+  await turn();
+  assert.equal(screen.zone().takes(), false);
+  const all = screen.dialog<{ all(): void; close(): void }>("LargeModal");
+  all.close();
+  all.all();
+  await turn();
+  await screen.answer("there", { ...answers, found: [] });
+  await screen.answer("put", { ...answers, did: 4 });
+  assert.deepEqual(screen.told(), [["This folder", "Uploaded 2 files."]]);
+  // What is there could not be looked up, so nothing goes up.
+  drops.drop([dropped("b", "b")]);
+  await turn();
+  await screen.answer("there", { ok: false, why: "notRunning" });
+  assert.deepEqual(screen.told(), [["This folder", REFUSAL_TEXTS.notRunning]]);
+  assert.equal(screen.zone().takes(), true);
+});
+
+test("B43: what is picked while something else is under way is told as not uploaded, beside what became of that, and nothing is done once the screen is left", async () => {
+  const one = treeOf({ a: bytesOf("a") });
+  const missed = "“a” wasn't uploaded, as something else was still under way. Pick it again.";
+  const done = { ok: true, did: 1, stayed: [] };
+  for (const which of ["folder", "files"] as const) {
+    const start = (screen: ReturnType<typeof filesScreen>) => {
+      if (which === "folder") {
+        const { pick } = screen.uploadFolder();
+        return () => pick(one);
+      }
+      const { pick } = screen.upload();
+      return () => pick(picked("a", some(1)));
+    };
+    const opened = () => {
+      const screen = filesScreen();
+      screen.go("Project folder");
+      return { screen, pick: start(screen) };
+    };
+    // While entries are deleted: what stayed of them is told as well.
+    const { screen, pick } = opened();
+    screen.remove("old");
+    await pick();
+    assert.equal(screen.waits(), 1, "only the deletion runs");
+    assert.deepEqual(screen.told(), [["This folder", missed]], which);
+    await screen.answer("changeEach", { ...done, stayed: [{ name: "old", why: "denied" }] });
+    assert.equal(screen.waits(), 0, which);
+    const stayed = `“old” wasn't deleted. ${REFUSAL_TEXTS.denied}`;
+    assert.deepEqual(screen.told().flat().sort(), ["This folder", "old", missed, stayed].sort(), which);
+    // Picked again it goes up, and the notice is gone; picking nothing leaves it.
+    await screen.upload().pick();
+    assert.ok(screen.told().flat().includes(missed), which);
+    await start(screen)();
+    assert.ok(!screen.told().flat().includes(missed), which);
+    // At each step of an upload of folders, also while it asks; that upload goes on as if nothing was picked.
+    for (const step of ["read", "looked up", "asked", "put"] as const) {
+      const { screen, pick } = opened();
+      let give = () => {};
+      const file = (then: (file: PickedFile) => void) => void (give = () => then(picked("old", some(1))));
+      screen.zone().drop([{ ...dropped("old", ""), file } as DroppedEntry]);
+      await turn();
+      if (step === "read") await pick();
+      give();
+      await turn();
+      if (step === "looked up") await pick();
+      await screen.answer("there", { ...done, found: [{ nth: 0, kind: "file" }] });
+      if (step === "asked") await pick();
+      const { names, close, replace } = screen.dialog<{ names: string[]; close(): void; replace(): void }>(
+        "ReplaceModal",
+      );
+      assert.deepEqual(names, ["old"], `${which} ${step}`);
+      close();
+      replace();
+      await turn();
+      if (step === "put") await pick();
+      assert.equal(screen.waits(), 1, `${which} ${step}`);
+      await screen.answer("put", done);
+      const told = screen.told().flat().sort();
+      assert.deepEqual(told, ["This folder", "Uploaded “old”.", missed].sort(), `${which} ${step}`);
+    }
+    const left = opened();
+    left.screen.leave();
+    await left.pick();
+    assert.equal(left.screen.waits(), 0, which);
+  }
+});
+
+test("B43: what was picked but not uploaded is named alone, else counted", () => {
+  const [a, shop] = [
+    { name: "a", kind: "file" },
+    { name: "shop", kind: "folder" },
+  ] as const;
+  assert.equal(
+    missedText([a, a]).text,
+    "2 files weren't uploaded, as something else was still under way. Pick them again.",
+  );
+  assert.match(missedText([a, shop]).text, /^2 entries weren't uploaded/);
+  assert.match(missedText([shop]).text, /^“shop” wasn't uploaded/);
 });

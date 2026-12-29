@@ -49,6 +49,8 @@ import {
   fileListRpc,
   filePlacesRpc,
   fileReadRpc,
+  filePutRpc,
+  fileThereRpc,
   fileWriteRpc,
 } from "../shared/box-files";
 import { boxGroupsDefinition } from "../shared/box-groups";
@@ -186,6 +188,9 @@ export interface PluginDeps {
   /** Replaces where box mode's network guard's folder, rules and the uid map are read (`NET_GUARD_PATHS`), for tests. */
   netGuardPaths?: NetGuardPaths;
 }
+
+/** How long a large file's first part waits for the boxes' settings: with its own runs within the time of a call. */
+const FILE_LIMIT_READ_MS = 1_000;
 
 /** What a time limit is for: a launch, a stop, or the stop's read of the settings. */
 export type TimeLimitPurpose = "start" | "stop" | "stop read";
@@ -350,6 +355,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     weekly: weeklyNow,
     memory: choiceNow,
     idle: choiceNow,
+    fileLimit: async () => (await stop.within(FILE_LIMIT_READ_MS, choiceNow(), { resolve: null }))?.fileLimitMb ?? null,
     cgroups: deps.boxCgroups,
     snapshots: snapshotsNow,
     // One that began while the image was built.
@@ -1211,6 +1217,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   host.handle(fileListRpc, (input) => boxes.files.list(input));
   host.handle(fileReadRpc, (input) => boxes.files.read(input));
   host.handle(fileWriteRpc, (input) => boxes.files.write(input));
+  host.handle(fileThereRpc, (input) => boxes.files.there(input));
+  host.handle(filePutRpc, (input) => boxes.files.put(input));
   host.handle(fileEntriesRpc, (input) => boxes.files.entries(input));
   host.handle(fileChangeRpc, (input) => boxes.files.change(input));
   // The snapshots of a box (B46): each input goes to `BoxSnapshots` as it came, which checks it whether Paseo did or

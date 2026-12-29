@@ -13,8 +13,14 @@ import { oneLine } from "./one-line";
 export const FILE_PLACES = ["project", "worktrees", "home"] as const;
 export type FilePlace = (typeof FILE_PLACES)[number];
 
-/** The largest file that is uploaded or downloaded. */
-export const FILE_MAX_BYTES = 100 * 1024 * 1024;
+/** The largest file that is uploaded or downloaded, in MB: what can be chosen in the boxes' settings, and unless it was. */
+export const FILE_LIMITS_MB = Object.freeze([100, 250, 500, 1024, 2048, 5120] as const);
+export const fileLimitSchema = z.literal(FILE_LIMITS_MB);
+export type FileLimitMb = z.output<typeof fileLimitSchema>;
+export const DEFAULT_FILE_LIMIT_MB: FileLimitMb = 100;
+export const mbBytes = (mb: number): number => mb * 1024 * 1024;
+/** No larger file is asked for or sent, whatever is chosen. */
+export const FILE_MAX_BYTES = mbBytes(Math.max(...FILE_LIMITS_MB));
 /**
  * How much of a file one call carries: each part is a message of its own, so a slow connection stays alive between two
  * (Paseo drops one that is silent for 45 s), and a run of its own, so none holds the box for longer.
@@ -22,6 +28,8 @@ export const FILE_MAX_BYTES = 100 * 1024 * 1024;
 export const FILE_PART_BYTES = 1024 * 1024;
 /** The most entries of a folder that are listed. */
 export const FILES_LISTED_MAX = 1000;
+/** The most folders and files one call puts into a box or looks up there. */
+export const TREE_MAX = 500;
 /** The longest name Linux takes, in bytes. */
 const NAME_MAX_BYTES = 255;
 /** How deep below its place a folder may lie, and how long the names on the way may be together. */
@@ -64,6 +72,12 @@ const namesFit = (path: readonly string[]) => path.reduce((sum, name) => sum + n
 const folderPath = z.array(entryName).max(PATH_MAX).refine(namesFit);
 /** The names from the place to an entry; the place itself is no entry, so nothing is done to it. */
 const entryPath = folderPath.refine((path) => path.length > 0);
+/** The names from the open folder to something that is to be in it or in a folder of it. */
+const belowPath = entryPath.refine((path) => path.every(isNewName));
+
+/** Whether something can get the names `below` in the folder `path`; a request with one that can't is none. */
+export const canBeBelow = (path: readonly string[], below: readonly string[]): boolean =>
+  belowPath.safeParse(below).success && folderPath.safeParse([...path, ...below]).success;
 
 const box = z.string().regex(BOX_NAME_PATTERN);
 const place = z.enum(FILE_PLACES);
@@ -85,6 +99,7 @@ export const FILE_REFUSALS = [
   "exists",
   /** The file changed while it was read, or something else has its place now. */
   "changed",
+  /** Larger than the boxes' settings allow (`FILE_LIMITS_MB`). */
   "tooBig",
   /** No room left where the box's files lie. */
   "full",
@@ -171,6 +186,37 @@ export const fileEachSchema = z.object({
   /** Which of those were not done, and why; they are as they were, but a folder that is `partly` gone. */
   stayed: z.array(z.object({ name: entryName, why: z.enum(FILE_REFUSALS) })).max(FILES_LISTED_MAX),
 });
+/** `fileEachSchema` where what is dealt with lies in several folders: each by its place in the request. */
+export const fileTreeSchema = fileEachSchema.extend({
+  did: z.number().int().min(1).max(TREE_MAX),
+  stayed: z
+    .array(
+      z.object({
+        nth: z
+          .number()
+          .int()
+          .min(0)
+          .max(TREE_MAX - 1),
+        why: z.enum(FILE_REFUSALS),
+      }),
+    )
+    .max(TREE_MAX),
+});
+/** What is there of the paths that were asked for, as far as it came. */
+export const fileThereSchema = fileTreeSchema.extend({
+  found: z
+    .array(
+      z.object({
+        nth: z
+          .number()
+          .int()
+          .min(0)
+          .max(TREE_MAX - 1),
+        kind: z.enum(FILE_KINDS),
+      }),
+    )
+    .max(TREE_MAX),
+});
 export const fileRefusedSchema = refused;
 
 /** The places of a box, each with its folder as the box names it. */
@@ -216,6 +262,48 @@ export const fileWriteRpc = defineRpc({
     })
     .strict(),
   output: z.union([fileDoneSchema, refused]),
+});
+
+/** Which of `paths`, each from the folder `path` on, are there; none behind a link is. */
+export const fileThereRpc = defineRpc({
+  name: "agentbox.files.there",
+  input: z.object({ box, place, path: folderPath, paths: z.array(belowPath).min(1).max(TREE_MAX) }).strict(),
+  output: z.union([fileThereSchema, refused]),
+});
+
+/**
+ * Puts folders and whole small files into the folder `path` and folders of it, in turn: a folder comes before what is in
+ * it, and one that is there already is as good as made.
+ */
+export const filePutRpc = defineRpc({
+  name: "agentbox.files.put",
+  input: z
+    .object({
+      box,
+      place,
+      path: folderPath,
+      things: z
+        .array(
+          z.discriminatedUnion("kind", [
+            z.object({ kind: z.literal("folder"), path: belowPath }).strict(),
+            /** `size`: its share of `data`; `replace` as for a write. */
+            z
+              .object({
+                kind: z.literal("file"),
+                path: belowPath,
+                size: z.number().int().min(0).max(FILE_PART_BYTES),
+                replace: z.boolean(),
+              })
+              .strict(),
+          ]),
+        )
+        .min(1)
+        .max(TREE_MAX),
+      /** The files' bytes, one after the other, together at most one part. */
+      data: z.base64().max(2 * FILE_PART_BYTES),
+    })
+    .strict(),
+  output: z.union([fileTreeSchema, refused]),
 });
 
 /** The entries of one folder something is done to, as the app showed them. */

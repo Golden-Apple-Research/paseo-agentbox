@@ -1,5 +1,7 @@
 import type { z } from "zod";
 import {
+  DEFAULT_FILE_LIMIT_MB,
+  FILE_LIMITS_MB,
   FILE_MAX_BYTES,
   FILE_PART_BYTES,
   FILES_LISTED_MAX,
@@ -7,8 +9,12 @@ import {
   fileEntriesRpc,
   fileListRpc,
   filePlacesRpc,
+  filePutRpc,
   fileReadRpc,
+  fileThereRpc,
+  type FileLimitMb,
   type FilePlace,
+  mbBytes,
   type FileRefusal,
   fileWriteRpc,
   PACK_NAME_CHARS,
@@ -60,7 +66,7 @@ const DONE = {
   rename: "renamed an entry",
   pack: "packed an archive",
 } as const;
-const DONE_TO_EACH = { remove: "deleted", move: "moved" } as const;
+const DONE_TO_EACH = { remove: "deleted", move: "moved", put: "uploaded" } as const;
 const IN_PLACE = {
   project: "in the project folder",
   worktrees: "in the worktrees folder",
@@ -73,10 +79,15 @@ export interface BoxFilesOptions {
   record: (name: string) => Promise<BoxRecord | null>;
   /** Someone works with the box's files, which is no session (`server/box-idle.ts`). */
   used: (name: string) => void;
+  /** The largest file as saved now, in MB; null while that can't be read. Answers in little time and never rejects. */
+  limitMb: () => Promise<FileLimitMb | null>;
   log: (line: LogText) => void;
 }
 
 export class BoxFiles {
+  /** The largest file as last read: a moment in which it can't be read refuses nothing that was allowed. */
+  private limitMb: FileLimitMb = DEFAULT_FILE_LIMIT_MB;
+
   constructor(private readonly options: BoxFilesOptions) {}
 
   /** The places of a running box. */
@@ -105,7 +116,9 @@ export class BoxFiles {
     const asked = fileReadRpc.input.safeParse(input);
     if (!asked.success) return NOT_ONE;
     const { box, place, ...rest } = asked.data;
-    return this.run(box, place, "part", { does: "read", ...rest, max: FILE_MAX_BYTES, part: FILE_PART_BYTES });
+    const request = { does: "read", ...rest, max: FILE_MAX_BYTES, part: FILE_PART_BYTES };
+    const answer = await this.run(box, place, "part", request);
+    return answer.ok && rest.offset === 0 && (await this.tooBig(answer.size)) ? refused("tooBig") : answer;
   }
 
   async write(input: unknown): Promise<FileAnswer<"done">> {
@@ -116,7 +129,8 @@ export class BoxFiles {
     const end = rest.offset + data.length;
     // Every part full but the last: what an upload costs follows from the file's size alone.
     if (end > rest.size || (end < rest.size && data.length !== FILE_PART_BYTES)) return NOT_ONE;
-    const answer = await this.run(box, place, "done", { does: "write", ...rest }, data);
+    const over = rest.offset === 0 && (await this.tooBig(rest.size));
+    const answer = over ? refused("tooBig") : await this.run(box, place, "done", { does: "write", ...rest }, data);
     if (!answer.ok || end === rest.size) this.note(box, place, "write", answer);
     return answer;
   }
@@ -136,14 +150,52 @@ export class BoxFiles {
     if (!asked.success) return NOT_ONE;
     const { box, place, ...rest } = asked.data;
     const answer = await this.run(box, place, "each", rest);
-    const what = logLine`box files: ${outside(box)}: ${outside(DONE_TO_EACH[rest.does])}`;
+    this.noteEach(box, place, rest.does, answer);
+    return answer;
+  }
+
+  async there(input: unknown): Promise<FileAnswer<"there">> {
+    const asked = fileThereRpc.input.safeParse(input);
+    if (!asked.success) return NOT_ONE;
+    const { box, place, ...rest } = asked.data;
+    return this.run(box, place, "there", { does: "there", ...rest });
+  }
+
+  async put(input: unknown): Promise<FileAnswer<"tree">> {
+    const asked = filePutRpc.input.safeParse(input);
+    if (!asked.success) return NOT_ONE;
+    const { box, place, data: text, ...rest } = asked.data;
+    const data = Buffer.from(text, "base64");
+    const size = rest.things.reduce((sum, thing) => sum + (thing.kind === "file" ? thing.size : 0), 0);
+    if (data.length !== size || size > FILE_PART_BYTES) return NOT_ONE;
+    const answer = await this.run(box, place, "tree", { does: "put", ...rest }, data);
+    this.noteEach(box, place, "put", answer);
+    return answer;
+  }
+
+  private noteEach(
+    box: string,
+    place: FilePlace,
+    does: keyof typeof DONE_TO_EACH,
+    answer: FileAnswer<"each"> | FileAnswer<"tree">,
+  ): void {
+    const what = logLine`box files: ${outside(box)}: ${outside(DONE_TO_EACH[does])}`;
     const where = logLine`entries ${outside(IN_PLACE[place])}`;
     if (!answer.ok) this.options.log(logLine`${what} ${where}: refused (${outside(answer.why)})`);
     else {
       const [done, asked] = [answer.did - answer.stayed.length, answer.did].map((n) => outside(String(n)));
       this.options.log(logLine`${what} ${done!} of ${asked!} ${where}`);
     }
-    return answer;
+  }
+
+  /**
+   * Whether a file of `size` is over the limit, asked at its first part: one under way goes on by the limit it began with.
+   * One within the smallest choice asks for no settings.
+   */
+  private async tooBig(size: number): Promise<boolean> {
+    if (size <= mbBytes(FILE_LIMITS_MB[0])) return false;
+    this.limitMb = (await this.options.limitMb()) ?? this.limitMb;
+    return size > mbBytes(this.limitMb);
   }
 
   /** The folders of the box's places, as the box has them: each is mounted on itself. */
@@ -153,7 +205,7 @@ export class BoxFiles {
   }
 
   /** Runs the program in the box for one request; every name in it goes in on the program's input. */
-  private async run<K extends "list" | "part" | "done" | "changed" | "each">(
+  private async run<K extends "list" | "part" | "done" | "changed" | "each" | "tree" | "there">(
     box: string,
     place: FilePlace,
     kind: K,
